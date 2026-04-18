@@ -2,12 +2,12 @@
 RAXUS — Multi-Agent Research API
 
 Fix (4): _resolve_query now explicitly prefers the most recent *user* message
-         when extracting the topic for follow-up resolution. Previously it took
-         the first message it found in reverse order (role: user OR assistant),
-         which meant a long assistant research report was usually picked and the
-         LLM extracted an unpredictable topic from 2,000 words of dense text.
+         when extracting the topic for follow-up resolution.
 
 Fix (5): FOLLOWUP_RE is now imported from utils.py — single source of truth.
+
+Fix (6): Redis is now optional — falls back to MemorySaver if Redis is
+         unavailable (e.g. on Railway free tier without Redis Stack).
 """
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,33 +16,55 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from dotenv import load_dotenv
 from graph.workflow import build_workflow
-from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from contextlib import asynccontextmanager
-from utils import FOLLOWUP_RE   # FIX (5): shared regex, no longer duplicated here
+from utils import FOLLOWUP_RE
 import uuid, os, json
-import redis.asyncio as aioredis
 from datetime import datetime
 
 load_dotenv()
 
 graph        = None
 _redis_saver = None
-redis_client = None
+redis_client = None   # None means Redis is unavailable — all guarded below
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global graph, _redis_saver, redis_client
-    redis_url    = os.getenv("REDIS_URL", "redis://localhost:6379")
-    redis_client = aioredis.from_url(redis_url, decode_responses=True)
-    _redis_saver = AsyncRedisSaver.from_conn_string(redis_url)
-    checkpointer = await _redis_saver.__aenter__()
-    print("✅ Redis checkpointer ready")
+
+    from langgraph.checkpoint.memory import MemorySaver
+
+    redis_url = os.getenv("REDIS_URL", "redis://localhost:6379")
+
+    try:
+        import redis.asyncio as aioredis
+        from langgraph.checkpoint.redis.aio import AsyncRedisSaver
+
+        redis_client = aioredis.from_url(redis_url, decode_responses=True)
+        await redis_client.ping()   # quick reachability test — fails fast if down
+
+        _redis_saver = AsyncRedisSaver.from_conn_string(redis_url)
+        checkpointer = await _redis_saver.__aenter__()
+        print("✅ Redis checkpointer ready")
+
+    except Exception as e:
+        print(f"⚠  Redis unavailable ({e})")
+        print("⚠  Falling back to in-memory checkpointer (no cross-session history)")
+        _redis_saver = None
+        redis_client = None
+        checkpointer = MemorySaver()
+
     graph = build_workflow().compile(checkpointer=checkpointer)
     print("✅ Graph compiled successfully")
     yield
-    await redis_client.aclose()
-    await _redis_saver.__aexit__(None, None, None)
+
+    if _redis_saver is not None:
+        try:
+            import redis.asyncio as aioredis
+            await redis_client.aclose()
+            await _redis_saver.__aexit__(None, None, None)
+        except Exception:
+            pass
 
 
 app = FastAPI(title="RAXUS — Multi-Agent Research API", lifespan=lifespan)
@@ -86,21 +108,12 @@ async def _resolve_query(query: str, history: list[dict] | None) -> str:
     Replace vague follow-ups ('research it', 'tell me more') with the actual
     topic extracted from conversation history.
 
-    FIX (4): Now explicitly prefers the most recent *user* message for topic
-    extraction. The old code iterated in reverse over both roles and picked
-    whichever came first — usually the assistant's last response, which could
-    be a 2,000-word report. Extracting a clean noun-phrase topic from that
-    reliably fails. The user's own phrasing is a much better signal.
-
-    Strategy:
-      1. Look for the most recent user message (len > 10 chars).
-      2. If none found, fall back to the most recent assistant message.
-      3. Send that single message to the LLM to extract the core topic.
+    FIX (4): Explicitly prefers the most recent *user* message for topic
+    extraction instead of the assistant's (often very long) last response.
     """
     if not FOLLOWUP_RE.search(query.strip()) or not history:
         return query
 
-    # FIX (4): prefer the last user message over the last assistant message
     source_content: str | None = None
 
     # Pass 1 — most recent user turn
@@ -109,7 +122,7 @@ async def _resolve_query(query: str, history: list[dict] | None) -> str:
             source_content = turn["content"].strip()
             break
 
-    # Pass 2 — fall back to most recent assistant turn if no user message found
+    # Pass 2 — fall back to most recent assistant turn
     if source_content is None:
         for turn in reversed(history):
             if turn.get("role") in ("assistant", "raxus") and len(turn.get("content", "").strip()) > 10:
@@ -129,8 +142,6 @@ async def _resolve_query(query: str, history: list[dict] | None) -> str:
                 "Extract the core research topic from the message below. "
                 "Return ONLY the topic as a short noun phrase — no extra words, no punctuation."
             )),
-            # Truncate to 300 chars — enough for a user query, avoids feeding
-            # entire assistant reports into the extraction prompt.
             HumanMessage(content=source_content[:300]),
         ])
         topic = resp.content.strip()
@@ -141,6 +152,26 @@ async def _resolve_query(query: str, history: list[dict] | None) -> str:
         return query
 
 
+# ─── Shared history writer ────────────────────────────────────────────────────
+
+async def _save_history(session_id: str, query: str, final_report: str, iterations: int):
+    """Write a history entry to Redis only if Redis is available."""
+    if redis_client is None:
+        return
+    try:
+        entry = {
+            "session_id":   session_id,
+            "query":        query,
+            "final_report": final_report,
+            "iterations":   iterations,
+            "timestamp":    datetime.utcnow().isoformat(),
+        }
+        await redis_client.lpush("research:history", json.dumps(entry))
+        await redis_client.ltrim("research:history", 0, 49)
+    except Exception as e:
+        print(f"⚠ History save failed: {e}")
+
+
 # ─── Shared SSE event generator ───────────────────────────────────────────────
 
 async def _research_event_generator(request: QueryRequest, session_id: str):
@@ -148,10 +179,8 @@ async def _research_event_generator(request: QueryRequest, session_id: str):
     from agents.chat   import chat
 
     try:
-        # Resolve follow-up BEFORE intent classification
         pre_resolved = await _resolve_query(request.query, request.history)
 
-        # Resolve intent
         if request.mode in ("chat", "research"):
             intent = request.mode
             print(f"🎯 Mode forced: {intent.upper()}")
@@ -209,15 +238,10 @@ async def _research_event_generator(request: QueryRequest, session_id: str):
                     final_report          = update.get("final_report", "")
                     event["final_report"] = final_report
                     event["session_id"]   = session_id
-                    history_entry = {
-                        "session_id":   session_id,
-                        "query":        resolved_query,
-                        "final_report": final_report,
-                        "iterations":   update.get("iteration", 0),
-                        "timestamp":    datetime.utcnow().isoformat(),
-                    }
-                    await redis_client.lpush("research:history", json.dumps(history_entry))
-                    await redis_client.ltrim("research:history", 0, 49)
+                    await _save_history(
+                        session_id, resolved_query,
+                        final_report, update.get("iteration", 0)
+                    )
                 yield f"data: {json.dumps(event)}\n\n"
 
         yield f"data: {json.dumps({'type': 'done', 'session_id': session_id})}\n\n"
@@ -238,9 +262,9 @@ async def stream_research(request: QueryRequest):
         _research_event_generator(request, session_id),
         media_type="text/event-stream",
         headers={
-            "Cache-Control":    "no-cache",
+            "Cache-Control":     "no-cache",
             "X-Accel-Buffering": "no",
-            "Connection":       "keep-alive",
+            "Connection":        "keep-alive",
         },
     )
 
@@ -276,15 +300,11 @@ async def run_research(request: QueryRequest):
         "model_outputs": [],
     }
     result = await graph.ainvoke(initial_state, config)
-    history_entry = {
-        "session_id":   session_id,
-        "query":        resolved,
-        "final_report": result.get("final_report", ""),
-        "iterations":   result.get("iteration", 0),
-        "timestamp":    datetime.utcnow().isoformat(),
-    }
-    await redis_client.lpush("research:history", json.dumps(history_entry))
-    await redis_client.ltrim("research:history", 0, 49)
+    await _save_history(
+        session_id, resolved,
+        result.get("final_report", ""),
+        result.get("iteration", 0)
+    )
     return ResearchResponse(
         session_id=session_id,
         final_report=result.get("final_report", ""),
@@ -297,12 +317,21 @@ async def run_research(request: QueryRequest):
 
 @app.get("/history")
 async def get_history(limit: int = 15):
-    entries = await redis_client.lrange("research:history", 0, limit - 1)
-    return [json.loads(e) for e in entries]
+    if redis_client is None:
+        return []
+    try:
+        entries = await redis_client.lrange("research:history", 0, limit - 1)
+        return [json.loads(e) for e in entries]
+    except Exception:
+        return []
 
 @app.delete("/history")
 async def clear_history():
-    await redis_client.delete("research:history")
+    if redis_client is not None:
+        try:
+            await redis_client.delete("research:history")
+        except Exception:
+            pass
     return {"message": "History cleared"}
 
 
@@ -310,12 +339,18 @@ async def clear_history():
 
 @app.get("/health")
 async def health():
-    try:
-        await redis_client.ping()
-        redis_ok = True
-    except Exception:
-        redis_ok = False
-    return {"status": "ok", "redis": redis_ok, "graph": graph is not None}
+    redis_ok = False
+    if redis_client is not None:
+        try:
+            await redis_client.ping()
+            redis_ok = True
+        except Exception:
+            pass
+    return {
+        "status": "ok",
+        "redis":  redis_ok,
+        "graph":  graph is not None,
+    }
 
 
 if __name__ == "__main__":
