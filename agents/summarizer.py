@@ -9,6 +9,28 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from agents.researcher import _invoke_with_retry, _is_model_blocked, _block_model
 
 # 70b is best quality for the final report — but falls back gracefully if TPD exhausted
+
+def _clean_output(text: str, max_chars: int = 12000) -> str:
+    """
+    Truncate to max_chars, then strip any repetition loop at the tail.
+    Detects when a short pattern (10-60 chars) repeats 5+ consecutive times
+    and cuts the output just before the loop starts.
+    """
+    text = text[:max_chars]
+
+    # Scan for repeating tail pattern
+    for pattern_len in range(10, 60):
+        tail = text[-(pattern_len * 6):]          # look at last 6 repetitions worth
+        chunk = tail[:pattern_len]
+        if chunk and tail.count(chunk) >= 5:
+            # Find where the loop starts in the full text and cut there
+            loop_start = text.rfind(chunk, 0, len(text) - pattern_len * 5)
+            if loop_start > len(text) // 2:       # only trim tail, never gut the report
+                text = text[:loop_start].rstrip()
+                print(f"⚠ Repetition loop detected and trimmed (pattern: {repr(chunk[:20])}...)")
+                break
+
+    return text
 SUMMARIZER_MODEL = "llama-3.3-70b-versatile"
 SUMMARIZER_FALLBACK_MODELS = [
     "openai/gpt-oss-20b",
@@ -38,11 +60,16 @@ async def summarize(state: dict) -> dict:
 
     msgs = [
         SystemMessage(content=(
-            "You are an expert research writer. Create professional, well-structured "
-            "reports in clean markdown. Use ## for main sections, ### for subsections, "
-            "**bold** for key terms. Start with an Executive Summary. "
-            "Make sure the report directly addresses the user's actual query — "
-            "avoid generic responses that don't match the user's intent."
+            "You are an expert research writer producing detailed, thorough reports. "
+            "Your goal is DEPTH and CLARITY — every section must be properly explained, "
+            "not just listed. Follow these rules strictly:\n"
+            "- Use ## for main sections, ### for subsections\n"
+            "- Every point must have 2-4 sentences of explanation — no bare bullet lists\n"
+            "- Use **bold** for key terms and explain what they mean in context\n"
+            "- Use tables only when comparing multiple items; always add a prose explanation after\n"
+            "- Never truncate a section — if you start a topic, finish it fully\n"
+            "- Write for a reader who knows nothing about the topic: define jargon, give examples\n"
+            "- Be specific: use names, dates, numbers, and real-world examples wherever possible"
         )),
         HumanMessage(content=(
             f"Research Query: {state['query']}\n\n"
@@ -50,13 +77,28 @@ async def summarize(state: dict) -> dict:
             f"Critic's Feedback:\n"
             f"{state.get('critique', 'None — research was approved on first pass.')}"
             f"{intent_note}\n\n"
-            f"Write a comprehensive, professional final report structured as:\n"
-            f"1. Executive Summary (3-4 sentences directly addressing the query)\n"
-            f"2. Main content sections (based on the research)\n"
-            f"3. Key Takeaways\n"
-            f"4. Recommendations (if applicable)\n\n"
-            f"Use clean markdown formatting throughout. "
-            f"Ensure the report is SPECIFIC to the query, not a generic overview."
+            f"Write a detailed, comprehensive final report using this structure:\n\n"
+            f"## Executive Summary\n"
+            f"4-5 sentences that directly answer the query. State the most important facts upfront.\n\n"
+            f"## Background & Context\n"
+            f"Explain the topic's origin, history, or setting in detail. "
+            f"Give the reader enough context to understand everything that follows.\n\n"
+            f"## [Main Topic Sections — use as many ## sections as needed]\n"
+            f"Each section must:\n"
+            f"  - Have a clear descriptive heading\n"
+            f"  - Open with 1-2 sentences introducing what the section covers\n"
+            f"  - Explain every point in 2-4 sentences (no bare one-liners)\n"
+            f"  - Include real examples, people, dates, or data where available\n"
+            f"  - Use ### subsections if a topic has multiple distinct aspects\n\n"
+            f"## Key Takeaways\n"
+            f"5-7 bullet points, each 2-3 sentences explaining WHY it matters — not just what it is.\n\n"
+            f"## Recommendations / Next Steps (if applicable)\n"
+            f"Practical, specific advice the reader can act on. Explain the reasoning behind each one.\n\n"
+            f"## Further Reading (if applicable)\n"
+            f"3-5 specific books, papers, or resources with a one-sentence description of each.\n\n"
+            f"IMPORTANT: Every section must be fully written out. "
+            f"Do not use placeholder text or abbreviate any section. "
+            f"The report must be self-contained — a reader with no prior knowledge should understand everything."
         )),
     ]
 
@@ -69,9 +111,9 @@ async def summarize(state: dict) -> dict:
 
     for model_name in models_to_try:
         try:
-            llm = ChatGroq(model=model_name, temperature=0.3)
+            llm = ChatGroq(model=model_name, temperature=0.5, max_tokens=6000)
             response = await _invoke_with_retry(llm, msgs)
-            final_report = response.content
+            final_report = _clean_output(response.content)
             print(f"📋 Final report generated via {model_name}")
             break
         except Exception as e:
