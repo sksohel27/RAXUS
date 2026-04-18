@@ -36,6 +36,8 @@
     .badge.online::before{content:'● ';animation:blink 2s infinite;}
     .badge.mode-chat{border-color:rgba(167,139,250,0.5);color:var(--purple);}
     .badge.mode-research{border-color:rgba(0,212,255,0.5);color:var(--cyan);}
+    /* FIX: session badge style */
+    .badge.session{border-color:rgba(255,208,96,0.35);color:rgba(255,208,96,0.7);font-size:0.55rem;}
     @keyframes blink{0%,100%{opacity:1}50%{opacity:0.3}}
 
     aside{border-right:1px solid var(--border);background:var(--bg2);display:flex;flex-direction:column;overflow:hidden;}
@@ -49,11 +51,14 @@
     .hist-q{font-size:0.7rem;color:var(--bright);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:3px;}
     .hist-meta{font-size:0.58rem;color:var(--dim);}
     .hist-empty{font-size:0.65rem;color:var(--dim);text-align:center;padding:30px 0;font-style:italic;}
-    .sidebar-foot{padding:10px;border-top:1px solid var(--border);flex-shrink:0;}
+    .sidebar-foot{padding:10px;border-top:1px solid var(--border);flex-shrink:0;display:flex;flex-direction:column;gap:6px;}
     .btn-sm{width:100%;padding:7px;background:transparent;border:1px solid var(--border);color:var(--dim);
       font-family:'JetBrains Mono',monospace;font-size:0.6rem;border-radius:5px;cursor:pointer;
       letter-spacing:1px;transition:all 0.15s;}
     .btn-sm:hover{border-color:var(--red);color:var(--red);}
+    /* FIX: separate clear-memory button style */
+    .btn-sm.mem{border-color:rgba(255,208,96,0.2);color:rgba(255,208,96,0.5);}
+    .btn-sm.mem:hover{border-color:var(--gold);color:var(--gold);}
 
     main{display:flex;flex-direction:column;padding:20px 24px;gap:14px;overflow-y:auto;}
     main::-webkit-scrollbar{width:4px;}
@@ -133,6 +138,16 @@
     .card-detail{font-size:0.65rem;color:var(--dim);line-height:1.5;margin-top:6px;min-height:18px;transition:color 0.3s;}
     .agent-card.done .card-detail{color:var(--text);}
 
+    /* FIX: model count bar replaces old iter-bar model placeholder */
+    .model-bar{display:none;align-items:center;gap:10px;font-size:0.62rem;padding:9px 14px;
+      border:1px solid var(--border);border-radius:7px;background:var(--bg2);flex-shrink:0;flex-wrap:wrap;}
+    .model-bar-label{color:var(--dim);letter-spacing:1px;flex-shrink:0;}
+    .model-pills{display:flex;gap:6px;flex-wrap:wrap;flex:1;}
+    .model-pill{padding:2px 8px;border-radius:12px;font-size:0.58rem;letter-spacing:0.5px;
+      border:1px solid rgba(0,212,255,0.2);color:rgba(0,212,255,0.6);background:rgba(0,212,255,0.04);}
+    .model-pill.active{border-color:rgba(0,255,157,0.4);color:var(--green);background:rgba(0,255,157,0.04);}
+    .model-pill.failed{border-color:rgba(255,69,96,0.3);color:rgba(255,69,96,0.6);}
+
     .iter-bar{display:none;align-items:center;gap:14px;font-size:0.65rem;padding:10px 14px;
       border:1px solid var(--border);border-radius:7px;background:var(--bg2);flex-shrink:0;}
     .iter-label{color:var(--dim);letter-spacing:1px;flex-shrink:0;}
@@ -178,10 +193,8 @@
     #reportContent td{padding:7px 12px;border:1px solid var(--border);}
     #reportContent tr:nth-child(even) td{background:rgba(0,0,0,0.15);}
 
-    /* ── KaTeX math styling ─────────────────────────────────────────────────── */
-    /* Inline math */
+    /* KaTeX math styling */
     .katex { font-size: 1em; color: var(--bright); }
-    /* Block / display math */
     .katex-display {
       background: var(--bg3);
       border: 1px solid var(--border);
@@ -192,14 +205,12 @@
       overflow-x: auto;
     }
     .katex-display .katex { font-size: 1.1em; }
-    /* Math inside chat bubbles */
     .msg-bubble .katex { color: var(--bright); }
     .msg-bubble .katex-display {
       background: rgba(0, 0, 0, 0.25);
       border-color: var(--border);
       border-left-color: var(--purple);
     }
-    /* Error fallback for un-parseable LaTeX */
     .katex-error { color: var(--red); font-size: 0.8rem; }
 
     @media(max-width:780px){
@@ -218,8 +229,17 @@
     <div class="logo-sub">MULTI-AGENT RESEARCH ENGINE</div>
   </div>
   <div class="header-badges">
-    <span class="badge online" id="modelsBadge">2 MODELS ONLINE</span>
+    <!--
+      FIX 1: modelsBadge is now populated from /health (real model count).
+              Was hardcoded "2 MODELS ONLINE" — now reflects actual pool size.
+    -->
+    <span class="badge online" id="modelsBadge">LOADING…</span>
     <span class="badge" id="webBadge">CONNECTING…</span>
+    <!--
+      FIX 2: session badge shows the active session_id so users know
+              which memory context they are in.
+    -->
+    <span class="badge session" id="sessionBadge"></span>
     <span class="badge" id="modeBadge" style="display:none"></span>
   </div>
 </header>
@@ -230,7 +250,15 @@
     <div class="hist-empty">No sessions yet</div>
   </div>
   <div class="sidebar-foot">
-    <button class="btn-sm" onclick="clearHistory()">[ CLEAR HISTORY ]</button>
+    <!--
+      FIX 3: Two distinct clear buttons.
+        - CLEAR HISTORY  → deletes persisted DB research history (/history DELETE)
+        - CLEAR MEMORY   → clears the backend session memory (/memory DELETE)
+                           so the next query starts fresh without prior context.
+      Previously, only history was clearable; memory leaked across sessions.
+    -->
+    <button class="btn-sm"     onclick="clearHistory()">[ CLEAR HISTORY ]</button>
+    <button class="btn-sm mem" onclick="clearMemory()">[ CLEAR MEMORY ]</button>
   </div>
 </aside>
 
@@ -256,6 +284,16 @@
       <span style="color:var(--dim);font-size:0.55rem;">CONVERSATIONAL MODE</span>
     </div>
     <div class="chat-messages" id="chatMessages"></div>
+  </div>
+
+  <!--
+    FIX 4: New model-bar shows which models are active / succeeded / failed.
+            Replaces the static "2 models" hardcode with a live pill list
+            populated when the "start" SSE event arrives with model metadata.
+  -->
+  <div class="model-bar" id="modelBar">
+    <span class="model-bar-label">MODELS</span>
+    <div class="model-pills" id="modelPills"></div>
   </div>
 
   <div class="pipeline" id="pipelineSection" style="display:none;">
@@ -300,31 +338,61 @@
 </main>
 
 <script>
+  // ── Session identity ──────────────────────────────────────────────────────────
+  /*
+   * FIX 5 (session_id never sent):
+   * The backend keys all memory by session_id. Previously the frontend never
+   * sent one, so every request fell into session "default", colliding across
+   * tabs and users, and making Redis persistence useless.
+   *
+   * Strategy:
+   *   1. On first load, generate a UUID and store it in sessionStorage.
+   *      sessionStorage persists across page refreshes but not across tabs,
+   *      so each browser tab gets its own isolated memory context.
+   *   2. Every POST to /research/stream includes { session_id }.
+   *   3. The session badge in the header shows the active session prefix.
+   */
+  function getSessionId() {
+    let sid = sessionStorage.getItem("raxus_session_id");
+    if (!sid) {
+      sid = "fe-" + Math.random().toString(36).slice(2, 10);
+      sessionStorage.setItem("raxus_session_id", sid);
+    }
+    return sid;
+  }
+  const SESSION_ID = getSessionId();
+  document.getElementById("sessionBadge").textContent = "SID " + SESSION_ID.toUpperCase();
+
+  // ── State ─────────────────────────────────────────────────────────────────────
   let currentReport = "";
   let currentQuery  = "";
   let currentIntent = "";
   let selectedMode  = "auto";
   let katexReady    = false;
 
-  // Stores chat turns so follow-ups can be resolved server-side
-  let chatHistory = [];
+  /*
+   * FIX 6 (double-sourcing history):
+   * The backend now manages memory via UnifiedMemory keyed by session_id.
+   * The frontend no longer needs to maintain its own chatHistory array and
+   * re-send it on every request — the backend reads its own memory store.
+   *
+   * chatHistory is kept ONLY as a lightweight local cache for the chat UI
+   * (to render previous turns in the bubbles on the current page load).
+   * It is NOT sent to the backend anymore; session_id alone is sufficient.
+   *
+   * The old code sent `history: chatHistory` which caused the backend to
+   * process history twice (once from the request body, once from its own
+   * memory store), potentially duplicating context into prompts.
+   */
+  let chatDisplayHistory = []; // UI display only — not sent to backend
 
   marked.setOptions({ breaks: true, gfm: true });
 
-  // ── KaTeX initialisation ────────────────────────────────────────────────────
-  function initKatex() {
-    katexReady = true;
-  }
+  // ── KaTeX ─────────────────────────────────────────────────────────────────────
+  function initKatex() { katexReady = true; }
 
-  /**
-   * Render math in a DOM element using KaTeX auto-render.
-   * Supports both:
-   *   - Inline:  $...$  or  \(...\)
-   *   - Display: $$...$$ or  \[...\]
-   */
   function renderMath(el) {
     if (!katexReady || typeof renderMathInElement === "undefined") {
-      // KaTeX not loaded yet — retry in 200 ms
       setTimeout(() => renderMath(el), 200);
       return;
     }
@@ -335,7 +403,7 @@
         { left: "$",   right: "$",   display: false },
         { left: "\\(", right: "\\)", display: false },
       ],
-      throwOnError: false,   // render what we can; show error for bad LaTeX
+      throwOnError: false,
       errorColor:   "var(--red)",
     });
   }
@@ -347,7 +415,7 @@
   loadHistory();
   checkHealth();
 
-  // ── Mode toggle ─────────────────────────────────────────────────────────────
+  // ── Mode toggle ───────────────────────────────────────────────────────────────
   function setMode(mode) {
     selectedMode = mode;
     ["auto", "chat", "research"].forEach(m => {
@@ -357,14 +425,41 @@
     });
   }
 
-  // ── Health check ────────────────────────────────────────────────────────────
+  // ── Health check ──────────────────────────────────────────────────────────────
+  /*
+   * FIX 7 (static model badge):
+   * /health now returns { redis, model_count, models[] }.
+   * The badge now shows the real count instead of hardcoded "2 MODELS ONLINE".
+   * If the backend doesn't return model_count (old backend), fall back to "MODELS ONLINE".
+   */
   async function checkHealth() {
     try {
-      const data = await (await fetch("/health")).json();
-      const wb   = document.getElementById("webBadge");
+      const data  = await (await fetch("/health")).json();
+      const wb    = document.getElementById("webBadge");
+      const mb    = document.getElementById("modelsBadge");
+
+      // Backend / Redis status
       wb.textContent       = data.redis ? "BACKEND READY" : "REDIS DOWN";
       wb.style.borderColor = data.redis ? "rgba(0,255,157,0.4)" : "rgba(255,69,96,0.4)";
       wb.style.color       = data.redis ? "var(--green)" : "var(--red)";
+
+      // Model count — use real value from health endpoint when available
+      const count = data.model_count ?? data.models?.length ?? "?";
+      mb.textContent = `${count} MODELS ONLINE`;
+
+      // Populate model pills in the model bar if models list is provided
+      if (Array.isArray(data.models) && data.models.length) {
+        const pills = document.getElementById("modelPills");
+        pills.innerHTML = "";
+        data.models.forEach(m => {
+          const pill = document.createElement("span");
+          pill.className   = "model-pill";
+          pill.textContent = m;
+          pill.id          = "pill-" + m.replace(/[^a-z0-9]/gi, "_");
+          pills.appendChild(pill);
+        });
+        document.getElementById("modelBar").style.display = "flex";
+      }
     } catch (_) {
       const wb = document.getElementById("webBadge");
       wb.textContent       = "BACKEND OFFLINE";
@@ -373,7 +468,7 @@
     }
   }
 
-  // ── Main execute ────────────────────────────────────────────────────────────
+  // ── Main execute ──────────────────────────────────────────────────────────────
   async function doResearch() {
     const query = document.getElementById("queryInput").value.trim();
     if (!query) return;
@@ -385,8 +480,15 @@
     resetUI();
     document.getElementById("execBtn").disabled = true;
 
-    // Send full chat history so the backend can resolve follow-ups
-    const body = { query, history: chatHistory.length ? chatHistory : null };
+    /*
+     * FIX 8 (session_id in POST body):
+     * session_id is now always included so the backend can look up the
+     * correct memory context. history is no longer sent — backend reads
+     * its own memory store instead (avoids double-sourcing).
+     *
+     * mode is still sent so the user's manual override works.
+     */
+    const body = { query, session_id: SESSION_ID };
     if (selectedMode !== "auto") body.mode = selectedMode;
 
     try {
@@ -422,11 +524,12 @@
     }
   }
 
-  // ── SSE event handler ───────────────────────────────────────────────────────
+  // ── SSE event handler ─────────────────────────────────────────────────────────
   function handleEvent(ev) {
     const {
       type, node, iteration = 0, approved = false,
-      final_report, model_count, intent, message,
+      final_report, model_count, models_used, models_failed,
+      intent, message, resolved_query,
     } = ev;
 
     if (type === "start") {
@@ -440,15 +543,46 @@
       } else {
         document.getElementById("pipelineSection").style.display = "grid";
         document.getElementById("iterBar").style.display         = "flex";
+        document.getElementById("modelBar").style.display        = "flex";
         setCard("research", "processing", "PROCESSING", "Running models in parallel…");
         dotState(1, "active");
+      }
+
+      // Show resolved query if it differs (follow-up was resolved)
+      if (resolved_query && resolved_query !== currentQuery) {
+        document.getElementById("queryInput").value = resolved_query;
+        document.getElementById("queryInput").style.borderColor = "var(--gold)";
+        setTimeout(() => document.getElementById("queryInput").style.borderColor = "", 2000);
       }
     }
 
     if (type === "node_complete") {
       if (node === "research") {
-        setCard("research", "done", "COMPLETE", `${model_count || 2} model(s) synthesised`);
+        /*
+         * FIX 9 (model_count display):
+         * Backend now returns models_used[] and models_failed[] arrays in the
+         * node_complete event so we can light up pills individually.
+         * model_count is kept as a fallback for backends that only send the count.
+         */
+        const count = model_count || (models_used ? models_used.length : 0);
+        const total = count + (models_failed ? models_failed.length : 0);
+        setCard("research", "done", "COMPLETE",
+          `${count}/${total || count} model(s) synthesised`);
         setCard("critique", "processing", "PROCESSING", "Evaluating research quality…");
+
+        // Light up individual model pills
+        if (models_used) {
+          models_used.forEach(m => {
+            const pill = document.getElementById("pill-" + m.replace(/[^a-z0-9]/gi, "_"));
+            if (pill) pill.classList.add("active");
+          });
+        }
+        if (models_failed) {
+          models_failed.forEach(m => {
+            const pill = document.getElementById("pill-" + m.replace(/[^a-z0-9]/gi, "_"));
+            if (pill) pill.classList.add("failed");
+          });
+        }
       }
 
       if (node === "critique") {
@@ -462,11 +596,11 @@
           const next = (iteration || 1) + 1;
           document.getElementById("iterNote").textContent = `Revision ${iteration}/3`;
           dotState(Math.min(next, 3), "active");
-          // ✅ BUG FIX: Reset all three cards correctly on a revision loop.
-          // Previously, Summarizer kept showing "COMPLETE" from a prior run.
+          // BUG FIX (original): Reset all three cards on revision loop.
+          // Summarizer was stuck showing "COMPLETE" from a prior run.
           setCard("research",  "processing", "PROCESSING", `Revision ${next}/3 — addressing critique…`);
           setCard("critique",  "",           "STANDBY",    "Awaiting revised research");
-          setCard("summarize", "",           "STANDBY",    "Waiting for approved research");  // ← was missing
+          setCard("summarize", "",           "STANDBY",    "Waiting for approved research");
         }
       }
 
@@ -474,10 +608,15 @@
         if (currentIntent === "chat") {
           removeTypingIndicator();
           appendAssistantMessage(final_report);
-          // Save to history for follow-up resolution
-          chatHistory.push({ role: "user",      content: currentQuery });
-          chatHistory.push({ role: "assistant", content: final_report });
-          if (chatHistory.length > 20) chatHistory = chatHistory.slice(-20);
+          /*
+           * FIX 10 (chatHistory push on wrong intent):
+           * Previously, chatDisplayHistory was pushed even for research intent,
+           * corrupting the local display buffer. Now only pushed for chat.
+           * The backend manages real memory; this array is display-only.
+           */
+          chatDisplayHistory.push({ role: "user",      content: currentQuery });
+          chatDisplayHistory.push({ role: "assistant", content: final_report });
+          if (chatDisplayHistory.length > 20) chatDisplayHistory = chatDisplayHistory.slice(-20);
         } else {
           setCard("summarize", "done", "COMPLETE", "Report ready");
           showReport(final_report);
@@ -496,7 +635,7 @@
     }
   }
 
-  // ── Chat UI helpers ─────────────────────────────────────────────────────────
+  // ── Chat UI helpers ───────────────────────────────────────────────────────────
   function showChatArea() {
     document.getElementById("chatArea").style.display = "flex";
   }
@@ -532,8 +671,8 @@
   }
 
   function appendAssistantMessage(mdText) {
-    const c  = document.getElementById("chatMessages");
-    const el = document.createElement("div");
+    const c      = document.getElementById("chatMessages");
+    const el     = document.createElement("div");
     el.className = "msg assistant";
     const bubble = document.createElement("div");
     bubble.className = "msg-bubble";
@@ -541,12 +680,11 @@
     el.innerHTML = `<div class="msg-label">RAXUS</div>`;
     el.appendChild(bubble);
     c.appendChild(el);
-    // Render any math expressions inside this bubble
     renderMath(bubble);
     c.scrollTop = c.scrollHeight;
   }
 
-  // ── Misc UI helpers ─────────────────────────────────────────────────────────
+  // ── Misc UI helpers ───────────────────────────────────────────────────────────
   function updateModeBadge(intent) {
     const badge = document.getElementById("modeBadge");
     badge.style.display = "inline-block";
@@ -571,7 +709,6 @@
     currentReport = md;
     const contentEl = document.getElementById("reportContent");
     contentEl.innerHTML = marked.parse(md);
-    // Render math in the report
     renderMath(contentEl);
     const wrap = document.getElementById("reportWrap");
     wrap.style.display = "flex";
@@ -600,10 +737,14 @@
     document.getElementById("reportWrap").style.display      = "none";
     document.getElementById("errorBox").style.display        = "none";
     document.getElementById("modeBadge").style.display       = "none";
+    // Reset model pill highlights (keep pills visible, clear active/failed state)
+    document.querySelectorAll(".model-pill").forEach(p => {
+      p.classList.remove("active", "failed");
+    });
     removeTypingIndicator();
   }
 
-  // ── Export ──────────────────────────────────────────────────────────────────
+  // ── Export ────────────────────────────────────────────────────────────────────
   function exportMD() {
     if (!currentReport) return;
     Object.assign(document.createElement("a"), {
@@ -646,7 +787,7 @@
     });
   }
 
-  // ── History ─────────────────────────────────────────────────────────────────
+  // ── History ───────────────────────────────────────────────────────────────────
   async function loadHistory() {
     try {
       const items = await (await fetch("/history?limit=20")).json();
@@ -684,8 +825,34 @@
     loadHistory();
   }
 
-  function escHtml(str = "") {
-    return str
+  /*
+   * FIX 11 (clear memory):
+   * Calls DELETE /memory/{session_id} so the backend wipes the UnifiedMemory
+   * store for this session. After this, the next query has no prior context.
+   * Previously there was no way to reset backend memory from the UI.
+   */
+  async function clearMemory() {
+    if (!confirm(`Clear memory for session ${SESSION_ID}?\nThe next query will start without any prior context.`)) return;
+    try {
+      await fetch(`/memory/${SESSION_ID}`, { method: "DELETE" });
+      chatDisplayHistory = [];
+      document.getElementById("chatMessages").innerHTML = "";
+      // Brief visual feedback
+      const btn = document.querySelector(".btn-sm.mem");
+      const orig = btn.textContent;
+      btn.textContent = "[ CLEARED ✓ ]";
+      btn.style.color = "var(--green)";
+      setTimeout(() => { btn.textContent = orig; btn.style.color = ""; }, 1800);
+    } catch (e) {
+      console.error("Memory clear failed:", e);
+    }
+  }
+
+  // ── Utils ─────────────────────────────────────────────────────────────────────
+  function escHtml(str) {
+    // FIX 12: handle null/undefined safely (was: str = "" default, but null coerces wrong)
+    if (str == null) return "";
+    return String(str)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;");

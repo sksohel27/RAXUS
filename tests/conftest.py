@@ -10,17 +10,14 @@ def make_llm_mock(content: str = "APPROVED") -> MagicMock:
     Return a mock that behaves like a ChatGroq instance:
       - mock_llm.ainvoke(messages) → coroutine returning an object with .content = content
 
-    FIX: The LLM itself (ChatGroq) is a regular synchronous class, so mock_llm must be
-    a plain MagicMock — not an AsyncMock.  Only ainvoke needs to be async.
-    Using AsyncMock for the top-level object causes AsyncMock to wrap every attribute
-    access (including __class__ checks inside LangChain), which can produce hard-to-
-    diagnose failures in more complex patches.
+    The LLM itself (ChatGroq) is a regular synchronous class, so mock_llm must be
+    a plain MagicMock — not an AsyncMock. Only ainvoke needs to be async.
     """
     mock_response         = MagicMock()
     mock_response.content = content
 
-    mock_llm         = MagicMock()                              # sync class instance
-    mock_llm.ainvoke = AsyncMock(return_value=mock_response)    # async method
+    mock_llm         = MagicMock()
+    mock_llm.ainvoke = AsyncMock(return_value=mock_response)
 
     return mock_llm
 
@@ -50,3 +47,34 @@ def summary_llm():
 @pytest.fixture
 def chat_llm():
     return make_llm_mock("I'm RAXUS, your AI assistant! How can I help you today?")
+
+
+# ── Memory fixtures ────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def sample_history():
+    """Sample conversation history for memory tests."""
+    return [
+        {"role": "user",      "content": "Tell me about LTIMindtree",
+         "intent": "research", "topic": "LTIMindtree", "timestamp": 1000.0},
+        {"role": "summarizer","content": "## LTIMindtree Overview\n\nLTIMindtree is...",
+         "intent": "research", "topic": "LTIMindtree", "timestamp": 1001.0},
+        {"role": "user",      "content": "How do I apply there?",
+         "intent": "research", "topic": "LTIMindtree jobs", "timestamp": 1002.0},
+    ]
+
+
+@pytest.fixture
+def research_state_with_history(sample_history):
+    """A ResearchState dict with populated history."""
+    return {
+        "query":         "how to get a job at LTIMindtree",
+        "research":      "",
+        "critique":      "",
+        "approved":      False,
+        "final_report":  "",
+        "messages":      [],
+        "iteration":     0,
+        "model_outputs": [],
+        "history":       sample_history,
+    }

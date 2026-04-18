@@ -1,296 +1,197 @@
 """
-RAXUS — Multi-Agent Research API
+RAXUS — Main entry point.
 
-Fix (4): _resolve_query now explicitly prefers the most recent *user* message
-         when extracting the topic for follow-up resolution.
+Orchestrates:
+  • Intent classification (chat vs research)
+  • Query resolution  (follow-ups → concrete topic via memory)
+  • Memory management (UnifiedMemory: in-process + optional Redis)
+  • Chat agent        (fast conversational responses)
+  • Research pipeline (multi-model → critic → summarizer)
 
-Fix (5): FOLLOWUP_RE is now imported from utils.py — single source of truth.
+Memory is keyed by session_id.  When running as a CLI, the session_id
+defaults to "default".  When running as an API, each client supplies its own.
 
-Fix (6): Redis is now optional — falls back to MemorySaver if Redis is
-         unavailable (e.g. on Railway free tier without Redis Stack).
+Fix (memory): All agents now receive full conversation history.
+Fix (context): _resolve_query uses memory to turn "how to get a job at LTIMindtree"
+               into a well-formed research topic rather than a generic response.
+Fix (fallback): multi-tier model fallback in researcher.py.
 """
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, FileResponse
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
-from dotenv import load_dotenv
-from graph.workflow import build_workflow
-from contextlib import asynccontextmanager
-from utils import FOLLOWUP_RE
-import uuid, os, json
-from datetime import datetime
+import asyncio
+import os
+import uuid
 
-load_dotenv()
+from langchain_groq import ChatGroq
+from langchain_core.messages import HumanMessage, SystemMessage
 
-graph        = None
-_redis_saver = None
-redis_client = None   # None means Redis is unavailable — all guarded below
+from agents.intent     import classify_intent
+from agents.chat       import chat
+from agents.memory     import get_memory
+from agents.researcher import _invoke_with_retry
+from graph.workflow    import build_workflow, ResearchState
+from utils             import FOLLOWUP_RE
+
+RESOLVER_MODEL = "llama-3.1-8b-instant"
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    global graph, _redis_saver, redis_client
+# ── Query resolver ────────────────────────────────────────────────────────────
 
-    from langgraph.checkpoint.memory import MemorySaver
-
-    redis_url = os.getenv("REDIS_URL", "redis://localhost:6379")
-
-    try:
-        import redis.asyncio as aioredis
-        from langgraph.checkpoint.redis.aio import AsyncRedisSaver
-
-        redis_client = aioredis.from_url(redis_url, decode_responses=True)
-        await redis_client.ping()   # quick reachability test — fails fast if down
-
-        _redis_saver = AsyncRedisSaver.from_conn_string(redis_url)
-        checkpointer = await _redis_saver.__aenter__()
-        print("✅ Redis checkpointer ready")
-
-    except Exception as e:
-        print(f"⚠  Redis unavailable ({e})")
-        print("⚠  Falling back to in-memory checkpointer (no cross-session history)")
-        _redis_saver = None
-        redis_client = None
-        checkpointer = MemorySaver()
-
-    graph = build_workflow().compile(checkpointer=checkpointer)
-    print("✅ Graph compiled successfully")
-    yield
-
-    if _redis_saver is not None:
-        try:
-            import redis.asyncio as aioredis
-            await redis_client.aclose()
-            await _redis_saver.__aexit__(None, None, None)
-        except Exception:
-            pass
-
-
-app = FastAPI(title="RAXUS — Multi-Agent Research API", lifespan=lifespan)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-# ─── Models ───────────────────────────────────────────────────────────────────
-
-class QueryRequest(BaseModel):
-    query:   str
-    history: list[dict] | None = None
-    mode:    str | None        = None   # "chat" | "research" | None (auto)
-
-
-class ResearchResponse(BaseModel):
-    session_id:   str
-    final_report: str
-    messages:     list
-    iterations:   int
-
-
-# ─── Static files ─────────────────────────────────────────────────────────────
-
-app.mount("/static", StaticFiles(directory="static"), name="static")
-
-@app.get("/")
-def root():
-    return FileResponse("static/index.html")
-
-
-# ─── Follow-up query resolver ─────────────────────────────────────────────────
-
-async def _resolve_query(query: str, history: list[dict] | None) -> str:
+async def _resolve_query(
+    query: str,
+    history: list[dict] | None,
+    session_id: str = "default",
+) -> str:
     """
-    Replace vague follow-ups ('research it', 'tell me more') with the actual
-    topic extracted from conversation history.
+    If the query is a vague follow-up ("research it", "tell me more"),
+    use memory + LLM to produce the concrete topic to research.
 
-    FIX (4): Explicitly prefers the most recent *user* message for topic
-    extraction instead of the assistant's (often very long) last response.
+    Fix (4): prefers the SHORT user message from history, not the long
+             assistant response, to avoid feeding bloated context to the LLM.
     """
-    if not FOLLOWUP_RE.search(query.strip()) or not history:
-        return query
+    if not FOLLOWUP_RE.search(query.strip()):
+        return query  # Not a follow-up — pass through unchanged
 
-    source_content: str | None = None
+    if not history:
+        # Try to get last topic from memory store
+        memory = get_memory()
+        last_topic = await memory.get_last_topic(session_id)
+        if last_topic:
+            return f"{query} about {last_topic}"
+        return query  # No context — return as-is
 
-    # Pass 1 — most recent user turn
-    for turn in reversed(history):
-        if turn.get("role") == "user" and len(turn.get("content", "").strip()) > 10:
-            source_content = turn["content"].strip()
-            break
+    # Prefer the most recent user message (short, < 300 chars)
+    context_turns = []
+    for turn in reversed(history[-8:]):
+        role    = turn.get("role", "")
+        content = turn.get("content", "")
+        if role == "user" and content and len(content) <= 300:
+            context_turns.insert(0, f"User: {content}")
+            break  # Just the most recent short user message
 
-    # Pass 2 — fall back to most recent assistant turn
-    if source_content is None:
-        for turn in reversed(history):
-            if turn.get("role") in ("assistant", "raxus") and len(turn.get("content", "").strip()) > 10:
-                source_content = turn["content"].strip()
+    # Fallback: use assistant's first 200 chars if no short user message
+    if not context_turns:
+        for turn in reversed(history[-6:]):
+            role    = turn.get("role", "")
+            content = turn.get("content", "")
+            if role in ("assistant", "raxus", "summarizer") and content:
+                context_turns.insert(0, f"Assistant: {content[:200]}...")
                 break
 
-    if source_content is None:
+    if not context_turns:
         return query
 
+    context_str = "\n".join(context_turns)
+
     try:
-        from langchain_groq import ChatGroq
-        from langchain_core.messages import HumanMessage, SystemMessage
-        from agents.researcher import _invoke_with_retry
-        llm  = ChatGroq(model="llama-3.1-8b-instant", temperature=0)
-        resp = await _invoke_with_retry(llm, [
+        llm  = ChatGroq(model=RESOLVER_MODEL, temperature=0)
+        msgs = [
             SystemMessage(content=(
-                "Extract the core research topic from the message below. "
-                "Return ONLY the topic as a short noun phrase — no extra words, no punctuation."
+                "You resolve vague follow-up queries into specific research topics.\n"
+                "Given recent conversation context and a follow-up message, "
+                "output ONLY the specific, concrete research query — "
+                "no explanation, no preamble, just the query string."
             )),
-            HumanMessage(content=source_content[:300]),
-        ])
-        topic = resp.content.strip()
-        print(f"🔗 Follow-up resolved: '{query}' → '{topic}'")
-        return topic
+            HumanMessage(content=(
+                f"Recent conversation:\n{context_str}\n\n"
+                f"Follow-up message: '{query}'\n\n"
+                f"What specific topic should be researched? "
+                f"Output only the research query."
+            )),
+        ]
+        response = await _invoke_with_retry(llm, msgs)
+        resolved = response.content.strip().strip('"').strip("'")
+        print(f"🔗 Resolved follow-up: '{query}' → '{resolved}'")
+        return resolved
     except Exception as e:
-        print(f"⚠ Follow-up resolution failed ({e}), using original query")
+        print(f"⚠ Query resolver failed ({e}), using original query")
         return query
 
 
-# ─── Shared history writer ────────────────────────────────────────────────────
+# ── Topic extractor (for memory tagging) ─────────────────────────────────────
 
-async def _save_history(session_id: str, query: str, final_report: str, iterations: int):
-    """Write a history entry to Redis only if Redis is available."""
-    if redis_client is None:
-        return
-    try:
-        entry = {
-            "session_id":   session_id,
-            "query":        query,
-            "final_report": final_report,
-            "iterations":   iterations,
-            "timestamp":    datetime.utcnow().isoformat(),
-        }
-        await redis_client.lpush("research:history", json.dumps(entry))
-        await redis_client.ltrim("research:history", 0, 49)
-    except Exception as e:
-        print(f"⚠ History save failed: {e}")
-
-
-# ─── Shared SSE event generator ───────────────────────────────────────────────
-
-async def _research_event_generator(request: QueryRequest, session_id: str):
-    from agents.intent import classify_intent
-    from agents.chat   import chat
-
-    try:
-        pre_resolved = await _resolve_query(request.query, request.history)
-
-        if request.mode in ("chat", "research"):
-            intent = request.mode
-            print(f"🎯 Mode forced: {intent.upper()}")
-        else:
-            intent = await classify_intent(pre_resolved)
-            print(f"🧠 Intent classified: {intent.upper()} — '{pre_resolved[:60]}'")
-
-        yield f"data: {json.dumps({'type': 'start', 'session_id': session_id, 'intent': intent})}\n\n"
-
-        # ── Chat branch ────────────────────────────────────────────────────
-        if intent == "chat":
-            reply = await chat(pre_resolved, history=request.history)
-            event = {
-                "type":         "node_complete",
-                "node":         "summarize",
-                "final_report": reply,
-                "session_id":   session_id,
-                "iteration":    0,
-                "approved":     True,
-            }
-            yield f"data: {json.dumps(event)}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'session_id': session_id})}\n\n"
-            return
-
-        # ── Research branch ────────────────────────────────────────────────
-        resolved_query = pre_resolved
-        if resolved_query != request.query:
-            print(f"🔗 Query rewritten: '{request.query}' → '{resolved_query}'")
-
-        config = {"configurable": {"thread_id": session_id}}
-        initial_state = {
-            "query":         resolved_query,
-            "research":      "",
-            "critique":      "",
-            "approved":      False,
-            "final_report":  "",
-            "messages":      [],
-            "iteration":     0,
-            "model_outputs": [],
-        }
-
-        async for chunk in graph.astream(initial_state, config, stream_mode="updates"):
-            for node_name, update in chunk.items():
-                event: dict = {
-                    "type":      "node_complete",
-                    "node":      node_name,
-                    "iteration": update.get("iteration", 0),
-                    "approved":  update.get("approved", False),
-                }
-                if node_name == "critique":
-                    event["critique"] = update.get("critique", "")
-                if node_name == "research":
-                    event["model_count"] = len(update.get("model_outputs", []))
-                if node_name == "summarize":
-                    final_report          = update.get("final_report", "")
-                    event["final_report"] = final_report
-                    event["session_id"]   = session_id
-                    await _save_history(
-                        session_id, resolved_query,
-                        final_report, update.get("iteration", 0)
-                    )
-                yield f"data: {json.dumps(event)}\n\n"
-
-        yield f"data: {json.dumps({'type': 'done', 'session_id': session_id})}\n\n"
-
-    except Exception as e:
-        print(f"❌ Stream error: {e}")
-        yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+async def _extract_topic(query: str) -> str:
+    """
+    Extract a short topic label (≤ 5 words) from the query for memory tagging.
+    Uses a simple heuristic first; LLM only for complex queries.
+    """
+    words = query.strip().split()
+    # Simple heuristic: strip common question words
+    stopwords = {
+        "what", "how", "why", "when", "where", "who", "is", "are", "was",
+        "were", "do", "does", "did", "can", "could", "should", "would",
+        "tell", "me", "about", "explain", "describe", "give", "show",
+        "research", "analyse", "analyze", "the", "a", "an", "to", "for",
+        "of", "in", "on", "at", "by", "with",
+    }
+    topic_words = [w for w in words if w.lower() not in stopwords]
+    if topic_words:
+        return " ".join(topic_words[:5])
+    return " ".join(words[:5])
 
 
-# ─── Streaming endpoint (primary) ────────────────────────────────────────────
+# ── Main pipeline ─────────────────────────────────────────────────────────────
 
-@app.post("/research/stream")
-async def stream_research(request: QueryRequest):
-    if not request.query.strip():
-        raise HTTPException(status_code=400, detail="Query cannot be empty")
-    session_id = str(uuid.uuid4())
-    return StreamingResponse(
-        _research_event_generator(request, session_id),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control":     "no-cache",
-            "X-Accel-Buffering": "no",
-            "Connection":        "keep-alive",
-        },
+async def run_pipeline(
+    query: str,
+    session_id: str = "default",
+) -> str:
+    """
+    Full pipeline:
+      1. Load memory for this session
+      2. Classify intent (chat or research)
+      3. Resolve follow-up queries using memory
+      4. Route to chat agent or research pipeline
+      5. Store turn in memory
+      6. Return response
+
+    Args:
+        query:      The user's message.
+        session_id: Unique session identifier (per user/conversation).
+
+    Returns:
+        The assistant's response string.
+    """
+    memory   = get_memory()
+    history  = await memory.get_history(session_id)
+
+    # Classify intent — pass history for context-aware routing
+    intent = await classify_intent(query, history=history)
+
+    # Resolve vague follow-ups using memory
+    resolved_query = await _resolve_query(query, history, session_id)
+
+    # Extract topic for memory tagging
+    topic = await _extract_topic(resolved_query)
+
+    # Store user turn in memory
+    await memory.add_turn(
+        session_id=session_id,
+        role="user",
+        content=query,
+        intent=intent,
+        topic=topic,
     )
 
+    # ── Chat branch ──────────────────────────────────────────────────────────
+    if intent == "chat":
+        print(f"🗨️  Chat: '{resolved_query[:60]}'")
+        response = await chat(
+            query=resolved_query,
+            history=history,
+        )
+        await memory.add_turn(
+            session_id=session_id,
+            role="assistant",
+            content=response,
+            intent="chat",
+            topic=topic,
+        )
+        return response
 
-# ─── Dedicated chat endpoint ──────────────────────────────────────────────────
+    # ── Research branch ──────────────────────────────────────────────────────
+    print(f"🔬 Research: '{resolved_query[:60]}'")
 
-@app.post("/chat")
-async def chat_endpoint(request: QueryRequest):
-    if not request.query.strip():
-        raise HTTPException(status_code=400, detail="Query cannot be empty")
-    from agents.chat import chat
-    reply = await chat(request.query, history=request.history)
-    return {"reply": reply}
-
-
-# ─── Non-streaming research fallback ─────────────────────────────────────────
-
-@app.post("/research", response_model=ResearchResponse)
-async def run_research(request: QueryRequest):
-    if not request.query.strip():
-        raise HTTPException(status_code=400, detail="Query cannot be empty")
-    session_id    = str(uuid.uuid4())
-    config        = {"configurable": {"thread_id": session_id}}
-    resolved      = await _resolve_query(request.query, request.history)
-    initial_state = {
-        "query":         resolved,
+    initial_state: ResearchState = {
+        "query":         resolved_query,
         "research":      "",
         "critique":      "",
         "approved":      False,
@@ -298,61 +199,76 @@ async def run_research(request: QueryRequest):
         "messages":      [],
         "iteration":     0,
         "model_outputs": [],
+        "history":       history,   # pass full memory to all agents
     }
-    result = await graph.ainvoke(initial_state, config)
-    await _save_history(
-        session_id, resolved,
-        result.get("final_report", ""),
-        result.get("iteration", 0)
-    )
-    return ResearchResponse(
+
+    workflow     = build_workflow()
+    app          = workflow.compile()
+    final_state  = await app.ainvoke(initial_state)
+    final_report = final_state.get("final_report", "")
+
+    if not final_report:
+        final_report = final_state.get("research", "Research completed but no report generated.")
+
+    # Store research result in memory
+    await memory.add_turn(
         session_id=session_id,
-        final_report=result.get("final_report", ""),
-        messages=result.get("messages", []),
-        iterations=result.get("iteration", 0),
+        role="summarizer",
+        content=final_report,
+        intent="research",
+        topic=topic,
     )
 
+    return final_report
 
-# ─── History ──────────────────────────────────────────────────────────────────
 
-@app.get("/history")
-async def get_history(limit: int = 15):
-    if redis_client is None:
-        return []
-    try:
-        entries = await redis_client.lrange("research:history", 0, limit - 1)
-        return [json.loads(e) for e in entries]
-    except Exception:
-        return []
+# ── CLI entry point ───────────────────────────────────────────────────────────
 
-@app.delete("/history")
-async def clear_history():
-    if redis_client is not None:
+async def main():
+    """Interactive CLI for RAXUS with persistent session memory."""
+    session_id = str(uuid.uuid4())[:8]
+    print(f"\n🤖 RAXUS — Multi-Agent Research Assistant")
+    print(f"   Session: {session_id}")
+    print(f"   Models:  Groq (Llama, Mixtral, Gemma) + Google Gemini + Ollama")
+    print(f"   Memory:  {'Redis' if os.getenv('REDIS_URL') else 'In-process'}")
+    print(f"   Type 'quit' to exit, 'clear' to reset memory\n")
+
+    while True:
         try:
-            await redis_client.delete("research:history")
-        except Exception:
-            pass
-    return {"message": "History cleared"}
+            user_input = input("You: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n👋 Goodbye!")
+            break
 
+        if not user_input:
+            continue
 
-# ─── Health ───────────────────────────────────────────────────────────────────
+        if user_input.lower() in ("quit", "exit", "bye"):
+            print("👋 Goodbye!")
+            break
 
-@app.get("/health")
-async def health():
-    redis_ok = False
-    if redis_client is not None:
-        try:
-            await redis_client.ping()
-            redis_ok = True
-        except Exception:
-            pass
-    return {
-        "status": "ok",
-        "redis":  redis_ok,
-        "graph":  graph is not None,
-    }
+        if user_input.lower() == "clear":
+            memory = get_memory()
+            await memory.clear(session_id)
+            print("🧹 Memory cleared.\n")
+            continue
+
+        if user_input.lower() == "history":
+            memory  = get_memory()
+            history = await memory.get_history(session_id)
+            print(f"\n📜 Session history ({len(history)} turns):")
+            for i, turn in enumerate(history[-10:], 1):
+                role    = turn.get("role", "?")
+                content = turn.get("content", "")[:80]
+                topic   = turn.get("topic", "")
+                print(f"  {i}. [{role}] {content}... (topic: {topic})")
+            print()
+            continue
+
+        print()
+        response = await run_pipeline(user_input, session_id=session_id)
+        print(f"RAXUS:\n{response}\n")
 
 
 if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000, reload=True)
+    asyncio.run(main())

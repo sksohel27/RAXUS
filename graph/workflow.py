@@ -1,5 +1,6 @@
 """
 LangGraph workflow for the multi-agent research pipeline.
+Now includes 'history' in ResearchState for memory-aware agents.
 """
 
 from langgraph.graph import StateGraph, END
@@ -10,17 +11,18 @@ from typing import TypedDict, List
 
 
 class ResearchState(TypedDict):
-    query:        str
-    research:     str
-    critique:     str
-    approved:     bool
-    final_report: str
-    messages:     List[dict]
-    iteration:    int
+    query:         str
+    research:      str
+    critique:      str
+    approved:      bool
+    final_report:  str
+    messages:      List[dict]
+    iteration:     int
     model_outputs: List[str]
+    history:       List[dict]   # full conversation memory passed through pipeline
 
 
-def should_continue(state: ResearchState) -> str:
+def should_continue(state: "ResearchState") -> str:
     """Route after critique: loop back to research or finalise."""
     if state.get("approved", False):
         return "summarize"
@@ -29,19 +31,19 @@ def should_continue(state: ResearchState) -> str:
     return "research"
 
 
-async def research_node(state: ResearchState) -> ResearchState:
+async def research_node(state: "ResearchState") -> "ResearchState":
     """Wraps research() and increments the iteration counter."""
-    updated = dict(state)
+    updated            = dict(state)
     updated["iteration"] = state.get("iteration", 0) + 1
-    result = await research(updated)
+    result             = await research(updated)
     return {**result, "iteration": updated["iteration"]}
 
 
-async def critique_node(state: ResearchState) -> ResearchState:
+async def critique_node(state: "ResearchState") -> "ResearchState":
     return await critique(state)
 
 
-async def summarize_node(state: ResearchState) -> ResearchState:
+async def summarize_node(state: "ResearchState") -> "ResearchState":
     return await summarize(state)
 
 
