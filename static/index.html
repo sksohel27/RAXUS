@@ -1,0 +1,695 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RAXUS — Multi-Agent Research</title>
+  <link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@300;400;600;700&family=JetBrains+Mono:ital,wght@0,300;0,400;0,600;1,300&display=swap" rel="stylesheet" />
+
+  <!-- KaTeX for math rendering -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css" />
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/contrib/auto-render.min.js"
+          onload="initKatex()"></script>
+
+  <!-- Marked for markdown rendering -->
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+
+  <style>
+    :root {
+      --bg:#060a12;--bg2:#0d1424;--bg3:#111b30;--border:#1a2744;
+      --cyan:#00d4ff;--green:#00ff9d;--gold:#ffd060;--red:#ff4560;
+      --purple:#a78bfa;--text:#9db8d2;--dim:#334e6a;--bright:#ddeeff;
+    }
+    *{margin:0;padding:0;box-sizing:border-box;}
+    body{font-family:'JetBrains Mono',monospace;background:var(--bg);color:var(--text);
+      display:grid;grid-template-columns:270px 1fr;grid-template-rows:56px 1fr;height:100vh;overflow:hidden;}
+
+    header{grid-column:1/-1;display:flex;align-items:center;padding:0 24px;
+      border-bottom:1px solid var(--border);background:var(--bg2);gap:16px;flex-shrink:0;}
+    .logo-wrap{display:flex;flex-direction:column;line-height:1;}
+    .logo{font-family:'Rajdhani',sans-serif;font-size:1.35rem;font-weight:700;color:var(--cyan);letter-spacing:6px;}
+    .logo-sub{font-size:0.55rem;color:var(--dim);letter-spacing:3px;margin-top:2px;}
+    .header-badges{display:flex;gap:8px;margin-left:auto;align-items:center;}
+    .badge{font-size:0.6rem;padding:3px 10px;border-radius:20px;letter-spacing:1.5px;border:1px solid var(--border);color:var(--dim);}
+    .badge.online{border-color:rgba(0,255,157,0.4);color:var(--green);}
+    .badge.online::before{content:'● ';animation:blink 2s infinite;}
+    .badge.mode-chat{border-color:rgba(167,139,250,0.5);color:var(--purple);}
+    .badge.mode-research{border-color:rgba(0,212,255,0.5);color:var(--cyan);}
+    @keyframes blink{0%,100%{opacity:1}50%{opacity:0.3}}
+
+    aside{border-right:1px solid var(--border);background:var(--bg2);display:flex;flex-direction:column;overflow:hidden;}
+    .sidebar-head{padding:16px 16px 10px;font-size:0.58rem;letter-spacing:3px;color:var(--dim);
+      text-transform:uppercase;border-bottom:1px solid var(--border);flex-shrink:0;}
+    .history-list{flex:1;overflow-y:auto;padding:10px;}
+    .history-list::-webkit-scrollbar{width:3px;}
+    .history-list::-webkit-scrollbar-thumb{background:var(--border);border-radius:2px;}
+    .hist-item{padding:9px 10px;border:1px solid var(--border);border-radius:6px;margin-bottom:6px;cursor:pointer;transition:all 0.15s;}
+    .hist-item:hover{border-color:var(--cyan);background:var(--bg3);}
+    .hist-q{font-size:0.7rem;color:var(--bright);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:3px;}
+    .hist-meta{font-size:0.58rem;color:var(--dim);}
+    .hist-empty{font-size:0.65rem;color:var(--dim);text-align:center;padding:30px 0;font-style:italic;}
+    .sidebar-foot{padding:10px;border-top:1px solid var(--border);flex-shrink:0;}
+    .btn-sm{width:100%;padding:7px;background:transparent;border:1px solid var(--border);color:var(--dim);
+      font-family:'JetBrains Mono',monospace;font-size:0.6rem;border-radius:5px;cursor:pointer;
+      letter-spacing:1px;transition:all 0.15s;}
+    .btn-sm:hover{border-color:var(--red);color:var(--red);}
+
+    main{display:flex;flex-direction:column;padding:20px 24px;gap:14px;overflow-y:auto;}
+    main::-webkit-scrollbar{width:4px;}
+    main::-webkit-scrollbar-thumb{background:var(--border);border-radius:2px;}
+
+    .query-row{display:flex;gap:10px;align-items:stretch;flex-shrink:0;}
+    .query-field{flex:1;position:relative;}
+    .field-label{position:absolute;top:-7px;left:12px;font-size:0.55rem;letter-spacing:2px;
+      color:var(--cyan);background:var(--bg);padding:0 5px;z-index:1;}
+    input[type="text"]{width:100%;height:100%;padding:13px 16px;background:var(--bg2);
+      border:1px solid var(--border);border-radius:7px;color:var(--bright);
+      font-family:'JetBrains Mono',monospace;font-size:0.88rem;outline:none;
+      transition:border-color 0.2s,box-shadow 0.2s;min-height:48px;}
+    input[type="text"]:focus{border-color:var(--cyan);box-shadow:0 0 0 3px rgba(0,212,255,0.07);}
+
+    .mode-toggle{display:flex;border:1px solid var(--border);border-radius:7px;overflow:hidden;flex-shrink:0;}
+    .mode-btn{padding:0 14px;background:transparent;border:none;border-right:1px solid var(--border);
+      color:var(--dim);font-family:'JetBrains Mono',monospace;font-size:0.62rem;letter-spacing:1.5px;
+      cursor:pointer;transition:all 0.2s;white-space:nowrap;}
+    .mode-btn:last-child{border-right:none;}
+    .mode-btn:hover{color:var(--text);background:var(--bg3);}
+    .mode-btn.active-auto{background:rgba(51,78,106,0.4);color:var(--text);}
+    .mode-btn.active-chat{background:rgba(167,139,250,0.15);color:var(--purple);}
+    .mode-btn.active-research{background:rgba(0,212,255,0.1);color:var(--cyan);}
+
+    .btn-execute{padding:0 24px;background:var(--cyan);color:var(--bg);border:none;border-radius:7px;
+      font-family:'Rajdhani',sans-serif;font-size:1rem;font-weight:700;letter-spacing:3px;
+      cursor:pointer;transition:all 0.2s;white-space:nowrap;flex-shrink:0;}
+    .btn-execute:hover{background:#33ddff;box-shadow:0 0 24px rgba(0,212,255,0.25);}
+    .btn-execute:disabled{background:var(--border);color:var(--dim);box-shadow:none;cursor:not-allowed;}
+
+    .chat-area{display:none;flex-direction:column;border:1px solid var(--border);border-radius:8px;
+      background:var(--bg2);overflow:hidden;flex-shrink:0;}
+    .chat-head{display:flex;align-items:center;justify-content:space-between;padding:10px 16px;
+      border-bottom:1px solid var(--border);font-size:0.6rem;letter-spacing:2.5px;
+      color:var(--purple);text-transform:uppercase;flex-shrink:0;}
+    .chat-messages{padding:16px;display:flex;flex-direction:column;gap:12px;max-height:380px;overflow-y:auto;}
+    .chat-messages::-webkit-scrollbar{width:3px;}
+    .chat-messages::-webkit-scrollbar-thumb{background:var(--border);}
+    .msg{display:flex;flex-direction:column;max-width:85%;gap:4px;}
+    .msg.user{align-self:flex-end;align-items:flex-end;}
+    .msg.assistant{align-self:flex-start;align-items:flex-start;}
+    .msg-label{font-size:0.55rem;letter-spacing:2px;color:var(--dim);text-transform:uppercase;}
+    .msg.user .msg-label{color:rgba(0,212,255,0.6);}
+    .msg.assistant .msg-label{color:rgba(167,139,250,0.7);}
+    .msg-bubble{padding:10px 14px;border-radius:8px;font-size:0.82rem;line-height:1.7;}
+    .msg.user .msg-bubble{background:rgba(0,212,255,0.08);border:1px solid rgba(0,212,255,0.2);color:var(--bright);}
+    .msg.assistant .msg-bubble{background:rgba(167,139,250,0.07);border:1px solid rgba(167,139,250,0.2);color:var(--text);}
+    .msg.assistant .msg-bubble p{margin-bottom:6px;}
+    .msg.assistant .msg-bubble p:last-child{margin-bottom:0;}
+    .msg.assistant .msg-bubble strong{color:var(--bright);}
+    .msg.assistant .msg-bubble code{background:var(--bg3);padding:1px 5px;border-radius:3px;color:var(--gold);font-size:0.8rem;}
+    .msg.assistant .msg-bubble ul,.msg.assistant .msg-bubble ol{margin:6px 0 6px 18px;}
+    .msg.assistant .msg-bubble li{margin-bottom:3px;}
+    .typing-indicator{display:flex;align-items:center;gap:4px;padding:10px 14px;
+      background:rgba(167,139,250,0.07);border:1px solid rgba(167,139,250,0.2);border-radius:8px;width:fit-content;}
+    .typing-dot{width:6px;height:6px;border-radius:50%;background:var(--purple);animation:typingBounce 1.2s ease-in-out infinite;}
+    .typing-dot:nth-child(2){animation-delay:0.2s;}
+    .typing-dot:nth-child(3){animation-delay:0.4s;}
+    @keyframes typingBounce{0%,60%,100%{transform:translateY(0);opacity:0.4}30%{transform:translateY(-5px);opacity:1}}
+
+    .pipeline{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;flex-shrink:0;}
+    .agent-card{border:1px solid var(--border);border-radius:8px;padding:14px 16px;background:var(--bg2);
+      transition:border-color 0.3s,background 0.3s;position:relative;overflow:hidden;}
+    .agent-card::before{content:'';position:absolute;top:0;left:0;right:0;height:2px;background:var(--border);transition:background 0.3s;}
+    .agent-card.processing{border-color:rgba(255,208,96,0.35);background:rgba(255,208,96,0.03);}
+    .agent-card.processing::before{background:var(--gold);animation:shimmer 1.2s ease-in-out infinite;}
+    .agent-card.done{border-color:rgba(0,255,157,0.3);background:rgba(0,255,157,0.02);}
+    .agent-card.done::before{background:var(--green);}
+    @keyframes shimmer{0%,100%{opacity:1}50%{opacity:0.4}}
+    .card-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;}
+    .card-name{font-family:'Rajdhani',sans-serif;font-size:0.85rem;font-weight:700;letter-spacing:2.5px;text-transform:uppercase;color:var(--bright);}
+    .card-icon{font-size:1rem;}
+    .card-status{font-size:0.6rem;letter-spacing:1.5px;color:var(--dim);transition:color 0.3s;}
+    .agent-card.processing .card-status{color:var(--gold);}
+    .agent-card.done .card-status{color:var(--green);}
+    .card-detail{font-size:0.65rem;color:var(--dim);line-height:1.5;margin-top:6px;min-height:18px;transition:color 0.3s;}
+    .agent-card.done .card-detail{color:var(--text);}
+
+    .iter-bar{display:none;align-items:center;gap:14px;font-size:0.65rem;padding:10px 14px;
+      border:1px solid var(--border);border-radius:7px;background:var(--bg2);flex-shrink:0;}
+    .iter-label{color:var(--dim);letter-spacing:1px;flex-shrink:0;}
+    .iter-dots{display:flex;gap:8px;}
+    .dot{width:9px;height:9px;border-radius:50%;border:1px solid var(--border);background:transparent;transition:all 0.3s;}
+    .dot.active{border-color:var(--gold);background:var(--gold);box-shadow:0 0 8px var(--gold);animation:dotpulse 1s infinite;}
+    .dot.done{border-color:var(--green);background:var(--green);}
+    @keyframes dotpulse{0%,100%{transform:scale(1)}50%{transform:scale(1.3)}}
+    .iter-note{color:var(--dim);margin-left:auto;font-style:italic;}
+
+    .error-box{display:none;padding:14px 18px;border:1px solid var(--red);border-radius:7px;
+      background:rgba(255,69,96,0.05);color:var(--red);font-size:0.78rem;flex-shrink:0;}
+
+    .report-wrap{display:none;border:1px solid var(--border);border-radius:8px;background:var(--bg2);
+      flex-direction:column;flex-shrink:0;}
+    .report-head{display:flex;align-items:center;justify-content:space-between;padding:12px 18px;
+      border-bottom:1px solid var(--border);flex-shrink:0;}
+    .report-title{font-family:'Rajdhani',sans-serif;font-size:0.7rem;letter-spacing:3px;color:var(--cyan);text-transform:uppercase;}
+    .export-row{display:flex;gap:8px;}
+    .btn-export{padding:5px 12px;background:transparent;border:1px solid var(--border);color:var(--dim);
+      font-family:'JetBrains Mono',monospace;font-size:0.6rem;border-radius:5px;cursor:pointer;
+      letter-spacing:1px;transition:all 0.15s;}
+    .btn-export:hover{border-color:var(--cyan);color:var(--cyan);}
+    .btn-export.copied{border-color:var(--green);color:var(--green);}
+    #reportContent{padding:24px 28px;line-height:1.85;font-size:0.85rem;color:var(--text);overflow-y:auto;max-height:55vh;}
+    #reportContent::-webkit-scrollbar{width:3px;}
+    #reportContent::-webkit-scrollbar-thumb{background:var(--border);}
+    #reportContent h1{font-family:'Rajdhani',sans-serif;font-size:1.6rem;color:var(--cyan);margin:0 0 16px;letter-spacing:1px;}
+    #reportContent h2{font-family:'Rajdhani',sans-serif;font-size:1.15rem;color:var(--cyan);margin:24px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--border);letter-spacing:1px;}
+    #reportContent h3{font-family:'Rajdhani',sans-serif;font-size:0.95rem;color:var(--green);margin:18px 0 8px;letter-spacing:1px;}
+    #reportContent p{margin-bottom:12px;}
+    #reportContent ul,#reportContent ol{margin:8px 0 14px 22px;}
+    #reportContent li{margin-bottom:5px;}
+    #reportContent strong{color:var(--bright);font-weight:600;}
+    #reportContent em{color:var(--text);font-style:italic;}
+    #reportContent code{background:var(--bg3);padding:2px 7px;border-radius:4px;color:var(--gold);font-size:0.82rem;}
+    #reportContent pre{background:var(--bg3);padding:14px;border-radius:6px;overflow-x:auto;margin:12px 0;}
+    #reportContent pre code{background:transparent;padding:0;}
+    #reportContent blockquote{border-left:3px solid var(--cyan);padding-left:16px;color:var(--dim);margin:12px 0;}
+    #reportContent hr{border:none;border-top:1px solid var(--border);margin:20px 0;}
+    #reportContent table{width:100%;border-collapse:collapse;margin:14px 0;font-size:0.82rem;}
+    #reportContent th{background:var(--bg3);padding:8px 12px;text-align:left;color:var(--bright);border:1px solid var(--border);}
+    #reportContent td{padding:7px 12px;border:1px solid var(--border);}
+    #reportContent tr:nth-child(even) td{background:rgba(0,0,0,0.15);}
+
+    /* ── KaTeX math styling ─────────────────────────────────────────────────── */
+    /* Inline math */
+    .katex { font-size: 1em; color: var(--bright); }
+    /* Block / display math */
+    .katex-display {
+      background: var(--bg3);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--cyan);
+      border-radius: 6px;
+      padding: 14px 18px;
+      margin: 14px 0;
+      overflow-x: auto;
+    }
+    .katex-display .katex { font-size: 1.1em; }
+    /* Math inside chat bubbles */
+    .msg-bubble .katex { color: var(--bright); }
+    .msg-bubble .katex-display {
+      background: rgba(0, 0, 0, 0.25);
+      border-color: var(--border);
+      border-left-color: var(--purple);
+    }
+    /* Error fallback for un-parseable LaTeX */
+    .katex-error { color: var(--red); font-size: 0.8rem; }
+
+    @media(max-width:780px){
+      body{grid-template-columns:1fr;grid-template-rows:56px 180px 1fr;}
+      aside{border-right:none;border-bottom:1px solid var(--border);}
+      .pipeline{grid-template-columns:1fr;}
+      .mode-toggle{display:none;}
+    }
+  </style>
+</head>
+<body>
+
+<header>
+  <div class="logo-wrap">
+    <div class="logo">RAXUS</div>
+    <div class="logo-sub">MULTI-AGENT RESEARCH ENGINE</div>
+  </div>
+  <div class="header-badges">
+    <span class="badge online" id="modelsBadge">2 MODELS ONLINE</span>
+    <span class="badge" id="webBadge">CONNECTING…</span>
+    <span class="badge" id="modeBadge" style="display:none"></span>
+  </div>
+</header>
+
+<aside>
+  <div class="sidebar-head">// Research History</div>
+  <div class="history-list" id="historyList">
+    <div class="hist-empty">No sessions yet</div>
+  </div>
+  <div class="sidebar-foot">
+    <button class="btn-sm" onclick="clearHistory()">[ CLEAR HISTORY ]</button>
+  </div>
+</aside>
+
+<main>
+  <div class="query-row">
+    <div class="query-field">
+      <span class="field-label">// QUERY</span>
+      <input type="text" id="queryInput" placeholder="Ask anything — chat or research a topic…" />
+    </div>
+    <div class="mode-toggle">
+      <button class="mode-btn active-auto" id="btnAuto"     onclick="setMode('auto')">AUTO</button>
+      <button class="mode-btn"             id="btnChat"     onclick="setMode('chat')">CHAT</button>
+      <button class="mode-btn"             id="btnResearch" onclick="setMode('research')">RESEARCH</button>
+    </div>
+    <button class="btn-execute" id="execBtn" onclick="doResearch()">EXECUTE</button>
+  </div>
+
+  <div class="error-box" id="errorBox"></div>
+
+  <div class="chat-area" id="chatArea">
+    <div class="chat-head">
+      <span>// RAXUS · Chat</span>
+      <span style="color:var(--dim);font-size:0.55rem;">CONVERSATIONAL MODE</span>
+    </div>
+    <div class="chat-messages" id="chatMessages"></div>
+  </div>
+
+  <div class="pipeline" id="pipelineSection" style="display:none;">
+    <div class="agent-card" id="card-research">
+      <div class="card-top"><span class="card-name">Researcher</span><span class="card-icon">🔬</span></div>
+      <div class="card-status" id="status-research">STANDBY</div>
+      <div class="card-detail" id="detail-research">Parallel models + optional web search</div>
+    </div>
+    <div class="agent-card" id="card-critique">
+      <div class="card-top"><span class="card-name">Critic</span><span class="card-icon">⚖️</span></div>
+      <div class="card-status" id="status-critique">STANDBY</div>
+      <div class="card-detail" id="detail-critique">Evaluates depth, accuracy, completeness</div>
+    </div>
+    <div class="agent-card" id="card-summarize">
+      <div class="card-top"><span class="card-name">Summarizer</span><span class="card-icon">📋</span></div>
+      <div class="card-status" id="status-summarize">STANDBY</div>
+      <div class="card-detail" id="detail-summarize">Generates structured final report</div>
+    </div>
+  </div>
+
+  <div class="iter-bar" id="iterBar">
+    <span class="iter-label">ITERATIONS</span>
+    <div class="iter-dots">
+      <div class="dot" id="dot-1"></div>
+      <div class="dot" id="dot-2"></div>
+      <div class="dot" id="dot-3"></div>
+    </div>
+    <span class="iter-note" id="iterNote"></span>
+  </div>
+
+  <div class="report-wrap" id="reportWrap">
+    <div class="report-head">
+      <span class="report-title">// Final Report</span>
+      <div class="export-row">
+        <button class="btn-export" onclick="exportMD()">[.MD]</button>
+        <button class="btn-export" onclick="exportPDF()">[PDF]</button>
+        <button class="btn-export" id="copyBtn" onclick="copyReport()">[COPY]</button>
+      </div>
+    </div>
+    <div id="reportContent"></div>
+  </div>
+</main>
+
+<script>
+  let currentReport = "";
+  let currentQuery  = "";
+  let currentIntent = "";
+  let selectedMode  = "auto";
+  let katexReady    = false;
+
+  // Stores chat turns so follow-ups can be resolved server-side
+  let chatHistory = [];
+
+  marked.setOptions({ breaks: true, gfm: true });
+
+  // ── KaTeX initialisation ────────────────────────────────────────────────────
+  function initKatex() {
+    katexReady = true;
+  }
+
+  /**
+   * Render math in a DOM element using KaTeX auto-render.
+   * Supports both:
+   *   - Inline:  $...$  or  \(...\)
+   *   - Display: $$...$$ or  \[...\]
+   */
+  function renderMath(el) {
+    if (!katexReady || typeof renderMathInElement === "undefined") {
+      // KaTeX not loaded yet — retry in 200 ms
+      setTimeout(() => renderMath(el), 200);
+      return;
+    }
+    renderMathInElement(el, {
+      delimiters: [
+        { left: "$$",  right: "$$",  display: true  },
+        { left: "\\[", right: "\\]", display: true  },
+        { left: "$",   right: "$",   display: false },
+        { left: "\\(", right: "\\)", display: false },
+      ],
+      throwOnError: false,   // render what we can; show error for bad LaTeX
+      errorColor:   "var(--red)",
+    });
+  }
+
+  document.getElementById("queryInput").addEventListener("keydown", e => {
+    if (e.key === "Enter") doResearch();
+  });
+
+  loadHistory();
+  checkHealth();
+
+  // ── Mode toggle ─────────────────────────────────────────────────────────────
+  function setMode(mode) {
+    selectedMode = mode;
+    ["auto", "chat", "research"].forEach(m => {
+      const id  = "btn" + m[0].toUpperCase() + m.slice(1);
+      const btn = document.getElementById(id);
+      btn.className = "mode-btn" + (m === mode ? ` active-${m}` : "");
+    });
+  }
+
+  // ── Health check ────────────────────────────────────────────────────────────
+  async function checkHealth() {
+    try {
+      const data = await (await fetch("/health")).json();
+      const wb   = document.getElementById("webBadge");
+      wb.textContent       = data.redis ? "BACKEND READY" : "REDIS DOWN";
+      wb.style.borderColor = data.redis ? "rgba(0,255,157,0.4)" : "rgba(255,69,96,0.4)";
+      wb.style.color       = data.redis ? "var(--green)" : "var(--red)";
+    } catch (_) {
+      const wb = document.getElementById("webBadge");
+      wb.textContent       = "BACKEND OFFLINE";
+      wb.style.borderColor = "rgba(255,69,96,0.4)";
+      wb.style.color       = "var(--red)";
+    }
+  }
+
+  // ── Main execute ────────────────────────────────────────────────────────────
+  async function doResearch() {
+    const query = document.getElementById("queryInput").value.trim();
+    if (!query) return;
+
+    currentQuery  = query;
+    currentReport = "";
+    currentIntent = "";
+
+    resetUI();
+    document.getElementById("execBtn").disabled = true;
+
+    // Send full chat history so the backend can resolve follow-ups
+    const body = { query, history: chatHistory.length ? chatHistory : null };
+    if (selectedMode !== "auto") body.mode = selectedMode;
+
+    try {
+      const response = await fetch("/research/stream", {
+        method:  "POST",
+        headers: { "Content-Type": "application/json" },
+        body:    JSON.stringify(body),
+      });
+      if (!response.ok) throw new Error(`Server ${response.status}: ${response.statusText}`);
+
+      const reader  = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer    = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop();
+        for (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+          const raw = line.slice(6).trim();
+          if (!raw) continue;
+          try { handleEvent(JSON.parse(raw)); } catch (e) { console.warn("SSE parse:", e); }
+        }
+      }
+    } catch (err) {
+      console.error(err);
+      showError(`⚠ ${err.message}`);
+    } finally {
+      document.getElementById("execBtn").disabled = false;
+    }
+  }
+
+  // ── SSE event handler ───────────────────────────────────────────────────────
+  function handleEvent(ev) {
+    const {
+      type, node, iteration = 0, approved = false,
+      final_report, model_count, intent, message,
+    } = ev;
+
+    if (type === "start") {
+      currentIntent = intent || "research";
+      updateModeBadge(currentIntent);
+
+      if (currentIntent === "chat") {
+        showChatArea();
+        appendUserMessage(currentQuery);
+        appendTypingIndicator();
+      } else {
+        document.getElementById("pipelineSection").style.display = "grid";
+        document.getElementById("iterBar").style.display         = "flex";
+        setCard("research", "processing", "PROCESSING", "Running models in parallel…");
+        dotState(1, "active");
+      }
+    }
+
+    if (type === "node_complete") {
+      if (node === "research") {
+        setCard("research", "done", "COMPLETE", `${model_count || 2} model(s) synthesised`);
+        setCard("critique", "processing", "PROCESSING", "Evaluating research quality…");
+      }
+
+      if (node === "critique") {
+        setCard("critique", "done", "COMPLETE", approved ? "✓ APPROVED" : "↻ Revision requested");
+        const dotIdx = Math.max(1, Math.min(iteration || 1, 3));
+        dotState(dotIdx, "done");
+        if (approved || iteration >= 3) {
+          document.getElementById("iterNote").textContent = approved ? "Approved ✓" : "Max iterations reached";
+          setCard("summarize", "processing", "PROCESSING", "Writing final report…");
+        } else {
+          const next = (iteration || 1) + 1;
+          document.getElementById("iterNote").textContent = `Revision ${iteration}/3`;
+          dotState(Math.min(next, 3), "active");
+          // ✅ BUG FIX: Reset all three cards correctly on a revision loop.
+          // Previously, Summarizer kept showing "COMPLETE" from a prior run.
+          setCard("research",  "processing", "PROCESSING", `Revision ${next}/3 — addressing critique…`);
+          setCard("critique",  "",           "STANDBY",    "Awaiting revised research");
+          setCard("summarize", "",           "STANDBY",    "Waiting for approved research");  // ← was missing
+        }
+      }
+
+      if (node === "summarize" && final_report) {
+        if (currentIntent === "chat") {
+          removeTypingIndicator();
+          appendAssistantMessage(final_report);
+          // Save to history for follow-up resolution
+          chatHistory.push({ role: "user",      content: currentQuery });
+          chatHistory.push({ role: "assistant", content: final_report });
+          if (chatHistory.length > 20) chatHistory = chatHistory.slice(-20);
+        } else {
+          setCard("summarize", "done", "COMPLETE", "Report ready");
+          showReport(final_report);
+          loadHistory();
+        }
+      }
+    }
+
+    if (type === "error") {
+      removeTypingIndicator();
+      showError(`⚠ ${message || "Unknown error"}`);
+    }
+
+    if (type === "done") {
+      removeTypingIndicator();
+    }
+  }
+
+  // ── Chat UI helpers ─────────────────────────────────────────────────────────
+  function showChatArea() {
+    document.getElementById("chatArea").style.display = "flex";
+  }
+
+  function appendUserMessage(text) {
+    const c  = document.getElementById("chatMessages");
+    const el = document.createElement("div");
+    el.className = "msg user";
+    el.innerHTML = `<div class="msg-label">YOU</div>
+                    <div class="msg-bubble">${escHtml(text)}</div>`;
+    c.appendChild(el);
+    c.scrollTop = c.scrollHeight;
+  }
+
+  function appendTypingIndicator() {
+    const c  = document.getElementById("chatMessages");
+    const el = document.createElement("div");
+    el.className = "msg assistant";
+    el.id        = "typingIndicator";
+    el.innerHTML = `<div class="msg-label">RAXUS</div>
+      <div class="typing-indicator">
+        <div class="typing-dot"></div>
+        <div class="typing-dot"></div>
+        <div class="typing-dot"></div>
+      </div>`;
+    c.appendChild(el);
+    c.scrollTop = c.scrollHeight;
+  }
+
+  function removeTypingIndicator() {
+    const el = document.getElementById("typingIndicator");
+    if (el) el.remove();
+  }
+
+  function appendAssistantMessage(mdText) {
+    const c  = document.getElementById("chatMessages");
+    const el = document.createElement("div");
+    el.className = "msg assistant";
+    const bubble = document.createElement("div");
+    bubble.className = "msg-bubble";
+    bubble.innerHTML = marked.parse(mdText);
+    el.innerHTML = `<div class="msg-label">RAXUS</div>`;
+    el.appendChild(bubble);
+    c.appendChild(el);
+    // Render any math expressions inside this bubble
+    renderMath(bubble);
+    c.scrollTop = c.scrollHeight;
+  }
+
+  // ── Misc UI helpers ─────────────────────────────────────────────────────────
+  function updateModeBadge(intent) {
+    const badge = document.getElementById("modeBadge");
+    badge.style.display = "inline-block";
+    badge.textContent   = intent === "chat" ? "CHAT MODE" : "RESEARCH MODE";
+    badge.className     = intent === "chat" ? "badge mode-chat" : "badge mode-research";
+  }
+
+  function setCard(name, cssClass, status, detail) {
+    const card = document.getElementById(`card-${name}`);
+    if (!card) return;
+    card.className = `agent-card${cssClass ? " " + cssClass : ""}`;
+    document.getElementById(`status-${name}`).textContent = status;
+    document.getElementById(`detail-${name}`).textContent = detail;
+  }
+
+  function dotState(n, state) {
+    const dot = document.getElementById(`dot-${Math.max(1, Math.min(n, 3))}`);
+    if (dot) dot.className = `dot ${state}`;
+  }
+
+  function showReport(md) {
+    currentReport = md;
+    const contentEl = document.getElementById("reportContent");
+    contentEl.innerHTML = marked.parse(md);
+    // Render math in the report
+    renderMath(contentEl);
+    const wrap = document.getElementById("reportWrap");
+    wrap.style.display = "flex";
+    setTimeout(() => wrap.scrollIntoView({ behavior: "smooth", block: "start" }), 100);
+  }
+
+  function showError(msg) {
+    const b = document.getElementById("errorBox");
+    b.textContent   = msg;
+    b.style.display = "block";
+  }
+
+  function resetUI() {
+    ["research", "critique", "summarize"].forEach(n => setCard(n, "", "STANDBY",
+      n === "research"   ? "Parallel models + optional web search"
+      : n === "critique" ? "Evaluates depth, accuracy, completeness"
+      : "Generates structured final report"
+    ));
+    [1, 2, 3].forEach(i => {
+      const d = document.getElementById(`dot-${i}`);
+      if (d) d.className = "dot";
+    });
+    document.getElementById("iterNote").textContent          = "";
+    document.getElementById("iterBar").style.display         = "none";
+    document.getElementById("pipelineSection").style.display = "none";
+    document.getElementById("reportWrap").style.display      = "none";
+    document.getElementById("errorBox").style.display        = "none";
+    document.getElementById("modeBadge").style.display       = "none";
+    removeTypingIndicator();
+  }
+
+  // ── Export ──────────────────────────────────────────────────────────────────
+  function exportMD() {
+    if (!currentReport) return;
+    Object.assign(document.createElement("a"), {
+      href:     URL.createObjectURL(new Blob([currentReport], { type: "text/markdown" })),
+      download: `raxus-report-${Date.now()}.md`,
+    }).click();
+  }
+
+  function exportPDF() {
+    if (!currentReport) return;
+    const w = window.open("", "_blank");
+    w.document.write(`<!DOCTYPE html><html><head><title>RAXUS Report</title>
+      <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css"/>
+      <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.js"><\/script>
+      <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/contrib/auto-render.min.js"
+              onload="renderMathInElement(document.body,{delimiters:[{left:'$$',right:'$$',display:true},{left:'$',right:'$',display:false}],throwOnError:false})"><\/script>
+      <style>
+        body{font-family:Georgia,serif;max-width:820px;margin:48px auto;line-height:1.85;color:#1a202c;}
+        h1,h2,h3{color:#1a365d;}
+        h2{border-bottom:1px solid #e2e8f0;padding-bottom:6px;}
+        code{background:#f5f5f5;padding:2px 5px;border-radius:3px;font-size:0.85em;}
+        pre{background:#f5f5f5;padding:16px;border-radius:6px;overflow-x:auto;}
+        blockquote{border-left:3px solid #4299e1;padding-left:16px;color:#718096;}
+        table{border-collapse:collapse;width:100%;}
+        th,td{border:1px solid #e2e8f0;padding:8px 12px;}
+        th{background:#ebf8ff;}
+        .katex-display{background:#f8fafc;border-left:3px solid #4299e1;padding:12px 16px;margin:14px 0;border-radius:4px;}
+      </style></head><body>${marked.parse(currentReport)}</body></html>`);
+    w.document.close();
+    setTimeout(() => w.print(), 800);
+  }
+
+  function copyReport() {
+    if (!currentReport) return;
+    navigator.clipboard.writeText(currentReport).then(() => {
+      const btn = document.getElementById("copyBtn");
+      btn.textContent = "[COPIED!]";
+      btn.classList.add("copied");
+      setTimeout(() => { btn.textContent = "[COPY]"; btn.classList.remove("copied"); }, 2000);
+    });
+  }
+
+  // ── History ─────────────────────────────────────────────────────────────────
+  async function loadHistory() {
+    try {
+      const items = await (await fetch("/history?limit=20")).json();
+      const list  = document.getElementById("historyList");
+      list.innerHTML = "";
+      if (!items.length) {
+        list.innerHTML = '<div class="hist-empty">No sessions yet</div>';
+        return;
+      }
+      items.forEach(item => {
+        const d   = new Date(item.timestamp);
+        const str = d.toLocaleString("en", {
+          month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+        });
+        const el = document.createElement("div");
+        el.className = "hist-item";
+        el.innerHTML = `<div class="hist-q">${escHtml(item.query)}</div>
+                        <div class="hist-meta">${str} · ${item.iterations} iter</div>`;
+        el.onclick = () => {
+          document.getElementById("queryInput").value = item.query;
+          currentReport = item.final_report;
+          currentQuery  = item.query;
+          showReport(item.final_report);
+        };
+        list.appendChild(el);
+      });
+    } catch (e) {
+      console.error("History load failed:", e);
+    }
+  }
+
+  async function clearHistory() {
+    if (!confirm("Clear all research history?")) return;
+    await fetch("/history", { method: "DELETE" });
+    loadHistory();
+  }
+
+  function escHtml(str = "") {
+    return str
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+</script>
+</body>
+</html>

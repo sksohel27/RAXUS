@@ -1,0 +1,39 @@
+services:
+
+  nexus-redis:
+    image: redis/redis-stack:latest
+    restart: unless-stopped
+    networks:
+      - nexus-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  nexus-api:
+    build: .
+    image: research-upgrade-api:latest
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    depends_on:
+      nexus-redis:
+        condition: service_healthy
+    networks:
+      - nexus-net
+
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    env_file:
+      - .env
+
+    environment:
+      REDIS_URL: redis://nexus-redis:6379
+      OLLAMA_HOST: http://host.docker.internal:11434
+      OLLAMA_MODEL: llama3.2
+
+networks:
+  nexus-net:
+    driver: bridge
