@@ -30,8 +30,9 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
 # ── Groq model pool ───────────────────────────────────────────────────────────
 GROQ_MODELS = [
     "llama-3.1-8b-instant",
+    "llama-3.3-70b-versatile",
 ]
-SYNTHESIS_MODEL = "llama-3.1-8b-instant"
+SYNTHESIS_MODEL = "llama-3.3-70b-versatile"
 
 # None = not yet checked, True/False = cached after first attempt
 _ollama_available: bool | None = None
