@@ -29,13 +29,9 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
 
 # ── Groq model pool ───────────────────────────────────────────────────────────
 GROQ_MODELS = [
-    "llama-3.1-8b-instant",    # fast & cheap   — always runs first
-    "llama-3.3-70b-versatile", # more capable   — great synthesis quality
+    "llama-3.1-8b-instant",
 ]
-
-# FIX (2): use the stronger model for synthesis so it can properly
-# combine and improve upon 70b-quality research outputs.
-SYNTHESIS_MODEL = "llama-3.3-70b-versatile"
+SYNTHESIS_MODEL = "llama-3.1-8b-instant"
 
 # None = not yet checked, True/False = cached after first attempt
 _ollama_available: bool | None = None

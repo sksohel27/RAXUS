@@ -6,7 +6,7 @@ from langchain_groq import ChatGroq
 from langchain_core.messages import HumanMessage, SystemMessage
 from agents.researcher import _invoke_with_retry
 
-SUMMARIZER_MODEL = "llama-3.3-70b-versatile"
+SUMMARIZER_MODEL = "llama-3.1-8b-instant"
 
 
 async def summarize(state: dict) -> dict:
