@@ -1,250 +1,329 @@
-# RAXUS — Multi-Agent Research AI
+# RAXUS — Multi-Agent Research Engine
 
-> **R**easoning **A**gent for e**X**haustive **U**nified **S**ynthesis
-
-A production-grade, multi-agent research pipeline powered by **Groq** LLMs and **LangGraph**. RAXUS autonomously researches any topic using parallel AI models, critiques its own output, iterates until satisfied, and delivers a polished final report — all streamed in real time.
-
-![Python](https://img.shields.io/badge/Python-3.11-blue?logo=python)
-![FastAPI](https://img.shields.io/badge/FastAPI-0.111-green?logo=fastapi)
-![LangGraph](https://img.shields.io/badge/LangGraph-latest-orange)
-![Groq](https://img.shields.io/badge/Groq-LLaMA3-red)
-![Docker](https://img.shields.io/badge/Docker-ready-blue?logo=docker)
-![Railway](https://img.shields.io/badge/Deployed-Railway-purple)
+> **A production-grade, self-healing multi-agent research pipeline built with LangGraph, FastAPI, and Groq.**  
+> RAXUS runs parallel LLM inference, iterative critique loops, and structured report generation — all streamed live to the browser via SSE.
 
 ---
 
-## How It Works
+## ✨ What It Does
 
-RAXUS uses a **critic-researcher loop** — it doesn't just generate one answer and stop. It:
+You type a question. RAXUS spins up **3 models in parallel**, synthesises their outputs, runs them through an **autonomous critic**, revises if needed, and delivers a **structured markdown report** — complete with executive summary, deep-dive sections, key takeaways, and recommendations.
 
-1. **Researches** your query in parallel using 2 Groq LLMs (+ optional local Ollama)
-2. **Synthesizes** the outputs into one coherent document
-3. **Critiques** its own work — identifies gaps, missing sections, inaccuracies
-4. **Loops back** if the critique finds issues (up to 3 iterations)
-5. **Summarizes** into a professional, markdown-formatted final report
+Chat mode handles casual conversation with full memory context. Research mode triggers the full multi-agent pipeline.
+
+---
+
+## 🏗️ Architecture
 
 ```
-Query → [Researcher × 2-3 models] → Synthesizer → Critic → ✅ Approve? → Summarizer → Report
-                                                         ↘ ❌ Reject? → back to Researcher
+User Query
+    │
+    ▼
+┌─────────────┐
+│  Intent     │  Keyword rules → LLM fallback
+│  Classifier │  chat / research / follow-up
+└──────┬──────┘
+       │
+       ▼
+┌─────────────┐      ┌──────────────────────────────────┐
+│   Memory    │◄────►│  UnifiedMemory                   │
+│   (Redis +  │      │  Redis (persistent) +            │
+│  in-process)│      │  In-process (fallback)           │
+└──────┬──────┘      └──────────────────────────────────┘
+       │
+       ▼
+┌──────────────────────────────────────────────────────┐
+│                  LangGraph Workflow                   │
+│                                                      │
+│  ┌────────────┐    ┌────────────┐    ┌────────────┐  │
+│  │ Researcher │───►│  Critic    │───►│ Summarizer │  │
+│  │            │    │            │    │            │  │
+│  │ 3 models   │    │ Evaluates  │    │ Structured │  │
+│  │ in parallel│    │ quality    │    │ report     │  │
+│  │ + web      │    │ ≤3 loops   │    │ generation │  │
+│  │ search     │◄───│            │    │            │  │
+│  └────────────┘    └────────────┘    └────────────┘  │
+│                                                      │
+└──────────────────────────────────────────────────────┘
+       │
+       ▼
+  SSE Stream → Browser
 ```
 
----
-
-## Features
-
-- **Multi-model parallel research** — LLaMA 3.1 8B + LLaMA 3.3 70B run simultaneously
-- **Self-critiquing pipeline** — the critic agent reviews and requests revisions
-- **Real-time streaming** — results stream via Server-Sent Events (SSE)
-- **Smart intent routing** — auto-detects chat vs. research (4-tier classifier, LLM fallback)
-- **Follow-up resolution** — "tell me more" resolves to the actual prior topic
-- **Web search integration** — optional Tavily search for live web context
-- **Local Ollama support** — plug in any local model as a third research node
-- **Chat mode** — general conversation without triggering the full pipeline
-- **Graceful degradation** — works without Redis, without Ollama, without Tavily
-- **Docker + Railway ready** — deploy in minutes
+**Models used:**
+- `groq/llama-3.1-8b-instant` — fast research + chat + critic
+- `groq/openai/gpt-oss-20b` — mid-tier research + synthesis
+- `groq/llama-3.3-70b-versatile` — final report (summarizer primary)
+- `ollama/llama3.2` — local synthesis + report (if available)
+- `groq/qwen/qwen3-32b` — fallback across all agents
 
 ---
 
-## Agent Architecture
-
-| Agent | Model | Role |
-|---|---|---|
-| `researcher.py` | LLaMA 3.1 8B + 3.3 70B (parallel) | Multi-model research + synthesis |
-| `critic.py` | LLaMA 3.1 8B | Quality evaluation & revision requests |
-| `summarizer.py` | LLaMA 3.3 70B | Final polished report generation |
-| `intent.py` | LLaMA 3.1 8B | Chat vs. research classification |
-| `chat.py` | LLaMA 3.1 8B | General conversation handler |
-
----
-
-## Project Structure
+## 📁 Project Structure
 
 ```
 raxus/
 ├── agents/
-│   ├── chat.py          # General conversation agent
-│   ├── critic.py        # Research quality evaluator
-│   ├── intent.py        # 4-tier intent classifier
-│   ├── researcher.py    # Multi-model parallel researcher
-│   └── summarizer.py    # Final report writer
+│   ├── chat.py           # Conversational agent (llama-3.1-8b-instant)
+│   ├── critic.py         # Research evaluator with fallback chain
+│   ├── intent.py         # 5-tier intent classifier (keyword + LLM)
+│   ├── memory.py         # UnifiedMemory: Redis + in-process
+│   ├── researcher.py     # Parallel multi-model researcher + synthesis
+│   └── summarizer.py     # Final report generator with repetition guard
 ├── graph/
-│   └── workflow.py      # LangGraph state machine
-├── static/
-│   └── index.html       # Web UI (single-page app)
+│   └── workflow.py       # LangGraph DAG definition
 ├── tests/
-│   ├── conftest.py
-│   ├── test_pipeline.py
-│   └── test_workflow.py
-├── main.py              # FastAPI app + SSE streaming
-├── utils.py             # Shared utilities (regex, helpers)
-├── Dockerfile
-├── docker-compose.yml
-└── requirements.txt
+│   ├── conftest.py       # Shared fixtures and LLM mocks
+│   └── test_pipeline.py  # Full test suite (all mocked, no API keys needed)
+├── static/
+│   └── index.html        # Frontend (vanilla JS + SSE + KaTeX + Marked)
+├── server.py             # FastAPI app + SSE stream endpoint
+├── main.py               # CLI entry point + query resolver
+└── utils.py              # Shared constants (FOLLOWUP_RE)
 ```
 
 ---
 
-## Quick Start
+## ⚙️ How Each Agent Works
+
+### 🔬 Researcher (`agents/researcher.py`)
+
+Runs **up to 3 models in parallel** (2 Groq + 1 Ollama when available). Each model independently researches the query with web context injected from Tavily. Outputs are synthesised by Ollama (local, fast) or a Groq fallback.
+
+Key behaviours:
+- Hard cap of 3 concurrent models via `asyncio.Semaphore`
+- Ollama reserves 1 slot; Groq gets the remaining 2
+- TPD-exhausted models are blocked in **Redis with a 6-hour TTL** — survives restarts
+- Exponential backoff retry on 429 rate limits (up to 4 attempts)
+- Fallback chain: `qwen/qwen3-32b` → `llama-3.1-8b-instant`
+
+### ⚖️ Critic (`agents/critic.py`)
+
+Evaluates research against 5 criteria: query coverage, depth, structure, completeness, accuracy. Returns `APPROVED` or a specific revision request.
+
+Key behaviours:
+- Uses `llama-3.1-8b-instant` (cheap, preserves 70b quota)
+- Falls back to `openai/gpt-oss-20b` → `qwen/qwen3-32b` if blocked
+- Auto-approves if all models fail (prevents pipeline deadlock)
+- Max 3 research→critique loops before forcing summarization
+
+### 📋 Summarizer (`agents/summarizer.py`)
+
+Generates the final structured report with Executive Summary, Background & Context, deep-dive sections, Key Takeaways, Recommendations, and Further Reading.
+
+Key behaviours:
+- Uses `llama-3.3-70b-versatile` as primary (best quality for final output)
+- Fallback: `openai/gpt-oss-20b` → `qwen/qwen3-32b` → `llama-3.1-8b-instant`
+- `_clean_output()` detects and trims repetition loops at the tail
+- `max_tokens=6000` prevents runaway generation
+- Temperature `0.5` reduces repetition while maintaining coherence
+
+### 🧠 Memory (`agents/memory.py`)
+
+Three-layer memory system:
+- `ConversationMemory` — in-process sliding window (20 turns)
+- `RedisMemoryStore` — Redis-backed persistent store (24h TTL per session)
+- `UnifiedMemory` — writes to both, reads Redis first (falls back to in-process)
+
+Sessions are isolated by `session_id`. The frontend generates a UUID per tab stored in `sessionStorage`.
+
+### 🎯 Intent Classifier (`agents/intent.py`)
+
+5-tier decision tree — LLM only fires for ambiguous long queries:
+
+| Tier | Condition | Intent | LLM? |
+|------|-----------|--------|------|
+| 0 | Vague follow-up ("tell me more", "research it") | research | ❌ |
+| 1 | Greeting / chitchat (≤6 words) | chat | ❌ |
+| 2 | Deep research keyword present | research | ❌ |
+| 3 | Quick factual lookup pattern | chat | ❌ |
+| 4 | Very short (≤5 words) | chat | ❌ |
+| 5 | Long/ambiguous | LLM decides | ✅ |
+
+---
+
+## 🚀 Getting Started
 
 ### Prerequisites
-- Python 3.11+
-- A [Groq API key](https://console.groq.com) (free)
-- Optional: [Tavily API key](https://app.tavily.com) for web search
 
-### Local Setup
+- Python 3.11+
+- Docker + Docker Compose (for local Redis)
+- A [Groq API key](https://console.groq.com/) (free tier works)
+- Optional: [Ollama](https://ollama.ai/) running locally
+- Optional: [Tavily API key](https://tavily.com/) for web search
+
+### Installation
 
 ```bash
-# 1. Clone the repo
 git clone https://github.com/sksohel27/RAXUS.git
 cd RAXUS
-
-# 2. Create virtual environment
-python -m venv venv
-venv\Scripts\activate        # Windows
-# source venv/bin/activate   # Mac/Linux
-
-# 3. Install dependencies
 pip install -r requirements.txt
+```
 
-# 4. Create .env file
-cp .env.example .env
-# Edit .env and add your API keys
+### Environment Variables
 
-# 5. Run the app
+Create a `.env` file:
+
+```env
+# Required
+GROQ_API_KEY=your_groq_api_key
+
+# Required for persistent memory
+REDIS_URL=redis://localhost:6379
+
+# Optional — enables web search
+TAVILY_API_KEY=your_tavily_api_key
+
+# Optional — enables local Ollama model
+OLLAMA_HOST=http://host.docker.internal:11434
+OLLAMA_MODEL=llama3.2
+```
+
+### Run Locally
+
+```bash
+# Start Redis
+docker run -d -p 6379:6379 redis:latest
+
+# Start the server
+uvicorn server:app --host 0.0.0.0 --port 8000 --reload
+```
+
+Open [http://localhost:8000](http://localhost:8000)
+
+### CLI Mode
+
+```bash
 python main.py
 ```
 
-Open [http://localhost:8000](http://localhost:8000) in your browser.
+Interactive REPL with session memory. Type `history` to inspect turns, `clear` to reset memory, `quit` to exit.
 
-### Docker Setup
+### Run with Docker Compose
 
 ```bash
-# Build and run with Docker Compose (includes Redis)
 docker-compose up --build
 ```
 
 ---
 
-## Environment Variables
+## 🧪 Testing
 
-Create a `.env` file in the root directory:
-
-```env
-# Required
-GROQ_API_KEY=your_groq_api_key_here
-
-# Optional — enables live web search in research
-TAVILY_API_KEY=your_tavily_api_key_here
-
-# Optional — Redis for conversation history persistence
-REDIS_URL=redis://localhost:6379
-
-# Optional — local Ollama for a third research model
-OLLAMA_HOST=http://host.docker.internal:11434
-OLLAMA_MODEL=llama3.2
-```
-
-> **Note:** RAXUS works without Redis (uses in-memory fallback) and without Ollama (uses Groq-only mode). Only `GROQ_API_KEY` is required.
-
----
-
-## API Reference
-
-### `POST /research/stream`
-Stream a full research pipeline via SSE.
+All tests are fully mocked — no API keys required:
 
 ```bash
-curl -X POST http://localhost:8000/research/stream \
-  -H "Content-Type: application/json" \
-  -d '{"query": "research the future of quantum computing"}'
-```
-
-### `POST /chat`
-Send a conversational message.
-
-```bash
-curl -X POST http://localhost:8000/chat \
-  -H "Content-Type: application/json" \
-  -d '{"query": "Hello, what can you do?"}'
-```
-
-### `POST /research`
-Non-streaming research (waits for full result).
-
-```bash
-curl -X POST http://localhost:8000/research \
-  -H "Content-Type: application/json" \
-  -d '{"query": "analyse the pros and cons of renewable energy"}'
-```
-
-### `GET /history`
-Retrieve recent research sessions (requires Redis).
-
-### `GET /health`
-Check service status.
-
-```json
-{"status": "ok", "redis": false, "graph": true}
-```
-
----
-
-## Intent Routing
-
-RAXUS uses a **4-tier classifier** — the LLM is only called as a last resort:
-
-| Tier | Trigger | Result |
-|---|---|---|
-| 0 | "research it", "tell me more", "elaborate" | Research (follow-up) |
-| 1 | Greetings, "thanks", "bye" | Chat |
-| 2 | "research", "analyse", "explain how", "compare" | Research |
-| 3 | Quick facts ("what time", "who is", "price of") | Chat |
-| 4 | Very short query (≤ 5 words) | Chat |
-| 5 | Long/ambiguous query | LLM decides |
-
----
-
-## Running Tests
-
-```bash
-# Run all tests (no API keys needed — all LLM calls are mocked)
+pip install pytest pytest-asyncio
 pytest tests/ -v
 ```
 
----
+Test coverage includes:
 
-## Deployment
-
-### Railway (Recommended)
-
-1. Fork this repo
-2. Connect to [Railway](https://railway.app) via GitHub
-3. Add environment variables in Railway → Variables tab:
-   - `GROQ_API_KEY`
-   - `TAVILY_API_KEY` (optional)
-4. Railway auto-detects the `Dockerfile` and deploys
-
-No Redis needed — RAXUS falls back to in-memory mode automatically.
+- **Critic**: required keys, approval logic, empty research guard, history context
+- **Summarizer**: final report generation, message accumulation, history injection
+- **Researcher**: parallel model calls, critique injection, memory context, web context fallback, retry logic
+- **Workflow**: routing logic, max iteration handling, state schema validation
+- **Memory**: sliding window, session isolation, Redis fallback, context string building
+- **Ollama**: reachability, model normalisation, caching, tag matching
+- **Chat**: history injection, None safety, summarizer turn handling
+- **Intent**: all 5 routing tiers, LLM fallback, memory continuity
+- **Integration**: full pipeline smoke test, LTIMindtree regression
 
 ---
 
-## Tech Stack
+## 🌐 API Reference
 
-- **[FastAPI](https://fastapi.tiangolo.com/)** — async API framework
-- **[LangGraph](https://langchain-ai.github.io/langgraph/)** — agent state machine
-- **[LangChain Groq](https://python.langchain.com/docs/integrations/chat/groq/)** — Groq LLM integration
-- **[Groq](https://groq.com/)** — ultra-fast LLM inference
-- **[Tavily](https://tavily.com/)** — real-time web search
-- **[Ollama](https://ollama.com/)** — local LLM support
-- **[Redis](https://redis.io/)** — conversation history persistence (optional)
-- **[Docker](https://www.docker.com/)** — containerization
+### `GET /health`
+
+```json
+{
+  "status": "ok",
+  "redis": true,
+  "model_count": 5,
+  "models": ["groq/llama-3.1-8b-instant", "groq/openai/gpt-oss-20b", "..."]
+}
+```
+
+### `POST /research/stream`
+
+Request body:
+```json
+{
+  "query": "How does transformer attention work?",
+  "session_id": "fe-abc12345",
+  "mode": "auto"
+}
+```
+
+Streams SSE events:
+```
+data: {"type": "start", "intent": "research", "resolved_query": "..."}
+data: {"type": "node_complete", "node": "research", "model_count": 3, "models_used": [...]}
+data: {"type": "node_complete", "node": "critique", "iteration": 1, "approved": false}
+data: {"type": "node_complete", "node": "summarize", "final_report": "## Executive Summary..."}
+data: {"type": "done"}
+```
+
+### `GET /history?limit=20`
+
+Returns recent research sessions (newest first).
+
+### `DELETE /history`
+
+Clears all research history.
+
+### `DELETE /memory/{session_id}`
+
+Clears backend memory for a specific session (resets conversation context).
 
 ---
 
-## License
+## ☁️ Deployment (Railway)
 
-MIT License — see [LICENSE](LICENSE) for details.
+1. Push to GitHub — Railway auto-deploys on push to `main`
+2. Add a Redis service in Railway
+3. In your RAXUS service → Variables, add:
+
+```
+REDIS_URL=${{Redis.REDIS_URL}}
+GROQ_API_KEY=your_key
+TAVILY_API_KEY=your_key   # optional
+```
+
+4. Set the start command:
+
+```
+uvicorn server:app --host 0.0.0.0 --port 8000
+```
 
 ---
 
-<p align="center">Built with ☕ and too many API calls</p>
+## 🔒 Rate Limit Handling
+
+RAXUS automatically manages Groq's free-tier TPD (tokens per day) limits:
+
+- When a model hits its daily limit, it's **blocked in Redis for 6 hours**
+- Blocked models are skipped across all agents (researcher, critic, summarizer)
+- Blocks survive server restarts (Redis-persisted)
+- Each agent has its own fallback chain of cheaper models
+- The pipeline never crashes — it degrades gracefully to available models
+
+---
+
+## 🛠️ Tech Stack
+
+| Layer | Technology |
+|-------|-----------|
+| API | FastAPI + SSE streaming |
+| Orchestration | LangGraph (DAG-based agent workflow) |
+| LLMs | Groq (Llama, GPT-OSS, Qwen) + Ollama |
+| Web Search | Tavily |
+| Memory | Redis + in-process fallback |
+| Frontend | Vanilla JS + Marked.js + KaTeX |
+| Testing | pytest + pytest-asyncio (fully mocked) |
+| Deployment | Railway (Docker) |
+
+---
+
+## 📄 License
+
+MIT
