@@ -25,4 +25,8 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
   CMD curl -f http://localhost:8000/health || exit 1
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+# FIX: was "main:app" — main.py is the CLI entry point, not a FastAPI app.
+#      The FastAPI application lives in server.py.
+#      docker-compose.yml already had this correct (it overrides CMD),
+#      but bare `docker run` was silently broken.
+CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8000"]

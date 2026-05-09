@@ -1,0 +1,42 @@
+# Dockerfile for Celery Worker
+# Build: docker build -f Dockerfile.celery -t research-upgrade-celery-worker:latest .
+# Run: docker run -it research-upgrade-celery-worker:latest
+
+FROM python:3.11-slim
+
+# Set working directory
+WORKDIR /app
+
+# Set environment variables
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc \
+    g++ \
+    make \
+    libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy and install Python dependencies
+COPY requirements.txt .
+RUN pip install --upgrade pip setuptools wheel && \
+    pip install -r requirements.txt
+
+# Copy application code
+COPY . .
+
+# Celery broker and backend configuration (can be overridden via environment)
+ENV CELERY_BROKER_URL=redis://redis:6379/0 \
+    CELERY_RESULT_BACKEND=redis://redis:6379/0 \
+    PYTHONUNBUFFERED=1
+
+# Health check: verify Celery worker can respond to inspect commands
+HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
+    CMD celery -A celery_app inspect active || exit 1
+
+# Default command: start Celery worker with solo pool (Windows-compatible)
+# Override CMD in docker-compose for different configurations
+CMD ["celery", "-A", "celery_app", "worker", "--loglevel=info", "--pool=solo", "--concurrency=1"]

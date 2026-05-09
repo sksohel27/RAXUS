@@ -1,37 +1,38 @@
 """
-RAXUS — FastAPI server.
+RAXUS — FastAPI server (v2.1.0 — canonical version, keep this one).
 
-Endpoints expected by the frontend:
-  GET  /health                    → { redis, model_count, models[] }
+Fixes applied:
+  • timestamp * 1000 so JS Date() renders correctly (was showing Jan 1 1970)
+  • models_used / models_failed read from state["models_succeeded"] /
+    state["models_failed"] returned by researcher.py (not a slice guess)
+  • _history replaced with HistoryRepository from db.py (PostgreSQL + fallback)
+  • /health reports db_backed flag
+  • DELETE /memory/{session_id} endpoint for frontend CLEAR MEMORY button
+
+Endpoints:
+  GET  /health                    → { redis, db_backed, model_count, models[] }
   POST /research/stream           → SSE stream of pipeline events
   GET  /history?limit=N           → list of past research sessions
   DELETE /history                 → clear all history
-  DELETE /memory/{session_id}     → clear backend memory for a session  ← NEW
+  DELETE /memory/{session_id}     → clear backend memory for a session
 
-SSE event shapes emitted to the frontend:
+SSE event shapes:
   { type:"start",         intent, resolved_query }
   { type:"node_complete", node:"research",  model_count, models_used[], models_failed[] }
   { type:"node_complete", node:"critique",  iteration, approved }
   { type:"node_complete", node:"summarize", final_report }
   { type:"error",         message }
   { type:"done" }
-
-Changes vs old server:
-  • /health now returns model_count and models[] list
-  • /research/stream reads session_id from body (not history array)
-  • /research/stream emits resolved_query in "start" event
-  • /research/stream emits models_used/models_failed in "research" node_complete
-  • DELETE /memory/{session_id} endpoint added
 """
 import asyncio
 import json
 import os
 import time
 import uuid
-from typing import Any, AsyncGenerator, Optional
+from typing import AsyncGenerator, Optional
 
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -40,37 +41,29 @@ from agents.intent     import classify_intent
 from agents.memory     import get_memory
 from agents.researcher import (
     _active_models,
-    _invoke_with_retry,
     GROQ_PRIMARY_MODELS,
     GROQ_EXTENDED_MODELS,
     GROQ_FALLBACK_MODELS,
 )
 from graph.workflow import build_workflow, ResearchState
 from main import _resolve_query, _extract_topic
+from db import get_history_repo
 
-app = FastAPI(title="RAXUS", version="2.0.0")
-
-# ── History store (in-process for now; swap for DB as needed) ─────────────────
-_history: list[dict] = []
+app = FastAPI(title="RAXUS", version="2.1.0")
 
 
 # ── Request model ─────────────────────────────────────────────────────────────
 
 class ResearchRequest(BaseModel):
     query:      str
-    session_id: Optional[str] = "default"   # FIX: frontend now sends this
-    mode:       Optional[str] = "auto"       # "auto" | "chat" | "research"
-    # history field removed — backend reads its own memory store instead
+    session_id: Optional[str] = "default"
+    mode:       Optional[str] = "auto"   # "auto" | "chat" | "research"
 
 
 # ── Health ────────────────────────────────────────────────────────────────────
 
 @app.get("/health")
 async def health():
-    """
-    FIX: now returns model_count and models[] so the frontend badge
-    shows real model count instead of hardcoded "2 MODELS ONLINE".
-    """
     redis_ok = False
     try:
         import redis.asyncio as aioredis
@@ -80,7 +73,6 @@ async def health():
     except Exception:
         pass
 
-    # Build the full model list (same logic as _active_models but synchronously)
     all_models = (
         [f"groq/{m}" for m in GROQ_PRIMARY_MODELS]
         + [f"groq/{m}" for m in GROQ_EXTENDED_MODELS]
@@ -92,6 +84,7 @@ async def health():
     return {
         "status":      "ok",
         "redis":       redis_ok,
+        "db_backed":   get_history_repo().is_db_backed,
         "model_count": len(all_models),
         "models":      all_models,
     }
@@ -106,14 +99,10 @@ def sse(data: dict) -> str:
 # ── Research / chat stream ────────────────────────────────────────────────────
 
 async def _stream_pipeline(req: ResearchRequest) -> AsyncGenerator[str, None]:
-    """
-    Core SSE generator. Handles both chat and research intents.
-    """
     session_id = req.session_id or "default"
     memory     = get_memory()
     history    = await memory.get_history(session_id)
 
-    # Classify intent — backend reads its own memory; no need for frontend history
     if req.mode == "chat":
         intent = "chat"
     elif req.mode == "research":
@@ -121,20 +110,15 @@ async def _stream_pipeline(req: ResearchRequest) -> AsyncGenerator[str, None]:
     else:
         intent = await classify_intent(req.query, history=history)
 
-    # Resolve follow-up queries
     resolved = await _resolve_query(req.query, history, session_id)
 
-    # Emit start event — include resolved_query so UI can update the input field
     yield sse({
         "type":           "start",
         "intent":         intent,
         "resolved_query": resolved,
     })
 
-    # Extract topic for memory
     topic = await _extract_topic(resolved)
-
-    # Store user turn
     await memory.add_turn(session_id, "user", req.query, intent=intent, topic=topic)
 
     # ── Chat branch ───────────────────────────────────────────────────────────
@@ -154,8 +138,6 @@ async def _stream_pipeline(req: ResearchRequest) -> AsyncGenerator[str, None]:
         return
 
     # ── Research branch ───────────────────────────────────────────────────────
-    active_models = await _active_models()
-
     initial_state: ResearchState = {
         "query":         resolved,
         "research":      "",
@@ -168,7 +150,6 @@ async def _stream_pipeline(req: ResearchRequest) -> AsyncGenerator[str, None]:
         "history":       history,
     }
 
-    # Track which nodes have been seen for SSE emission
     last_iteration = 0
     last_research  = ""
 
@@ -176,29 +157,30 @@ async def _stream_pipeline(req: ResearchRequest) -> AsyncGenerator[str, None]:
         workflow = build_workflow()
         app_wf   = workflow.compile()
 
-        # Stream events via astream_events (LangGraph ≥ 0.1)
         async for event in app_wf.astream(initial_state, stream_mode="values"):
-            # event is the full state snapshot after each node
             iter_now = event.get("iteration", 0)
             research = event.get("research", "")
             critique = event.get("critique", "")
             approved = event.get("approved", False)
             report   = event.get("final_report", "")
 
-            # Researcher node completed (new research content)
+            # Researcher node completed
             if research and research != last_research:
                 last_research = research
-                model_count   = len(event.get("model_outputs", []))
-                # Build succeeded/failed lists from model_outputs
-                all_model_names = [f"{p}/{m}" for p, m in active_models]
-                models_used_count = model_count
+
+                # FIX #5: read actual succeeded/failed lists from state
+                # (researcher.py now returns these keys directly)
+                models_succeeded = event.get("models_succeeded", [])
+                models_failed    = event.get("models_failed", [])
+                model_count      = len(models_succeeded)
+
                 yield sse({
-                    "type":         "node_complete",
-                    "node":         "research",
-                    "iteration":    iter_now,
-                    "model_count":  models_used_count,
-                    "models_used":  all_model_names[:models_used_count],
-                    "models_failed": all_model_names[models_used_count:],
+                    "type":          "node_complete",
+                    "node":          "research",
+                    "iteration":     iter_now,
+                    "model_count":   model_count,
+                    "models_used":   models_succeeded,
+                    "models_failed": models_failed,
                 })
 
             # Critique node completed
@@ -216,22 +198,22 @@ async def _stream_pipeline(req: ResearchRequest) -> AsyncGenerator[str, None]:
                 await memory.add_turn(
                     session_id, "summarizer", report, intent="research", topic=topic
                 )
-                # Save to history store
-                _history.append({
+                # FIX #1: multiply by 1000 so JS new Date() renders correctly
+                get_history_repo().add({
                     "id":           str(uuid.uuid4()),
+                    "session_id":   session_id,
                     "query":        req.query,
                     "resolved":     resolved,
                     "final_report": report,
                     "iterations":   iter_now,
-                    "timestamp":    time.time(),
-                    "session_id":   session_id,
+                    "timestamp":    time.time() * 1000,
                 })
                 yield sse({
                     "type":         "node_complete",
                     "node":         "summarize",
                     "final_report": report,
                 })
-                break  # Pipeline complete
+                break
 
     except Exception as e:
         yield sse({"type": "error", "message": str(e)})
@@ -245,7 +227,7 @@ async def research_stream(req: ResearchRequest):
         _stream_pipeline(req),
         media_type="text/event-stream",
         headers={
-            "Cache-Control":   "no-cache",
+            "Cache-Control":     "no-cache",
             "X-Accel-Buffering": "no",
         },
     )
@@ -255,26 +237,19 @@ async def research_stream(req: ResearchRequest):
 
 @app.get("/history")
 async def get_history(limit: int = 20):
-    """Return most recent research sessions, newest first."""
-    items = sorted(_history, key=lambda x: x["timestamp"], reverse=True)
-    return items[:limit]
+    return get_history_repo().list(limit=limit)
 
 
 @app.delete("/history")
 async def delete_history():
-    _history.clear()
+    get_history_repo().clear()
     return {"deleted": True}
 
 
-# ── Memory (NEW) ──────────────────────────────────────────────────────────────
+# ── Memory ────────────────────────────────────────────────────────────────────
 
 @app.delete("/memory/{session_id}")
 async def delete_memory(session_id: str):
-    """
-    FIX: Clear backend memory for a session.
-    Frontend's "CLEAR MEMORY" button calls this so users can start fresh
-    without reloading the page or generating a new session_id.
-    """
     memory = get_memory()
     await memory.clear(session_id)
     return {"deleted": True, "session_id": session_id}

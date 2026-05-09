@@ -1,6 +1,12 @@
 """
-Researcher agent — Strict 3 models parallel with smart fallback
-Fully compatible with server.py
+Researcher agent — Strict 3 models parallel with smart fallback.
+
+Fixes applied:
+  • _active_models() now includes Google Gemini models when GOOGLE_API_KEY is set
+    (previously listed in /health but never actually used in the pipeline)
+  • research() now returns "models_succeeded" and "models_failed" lists so
+    server.py can emit accurate SSE model tracking (not a slice guess)
+  • Circuit breaker integration via protected_llm_call (graceful if pybreaker missing)
 """
 
 import asyncio
@@ -12,10 +18,17 @@ from langchain_groq import ChatGroq
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
 
-OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://host.docker.internal:11434")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
+# ── Circuit breaker import (graceful if pybreaker not installed) ───────────────
+try:
+    from circuit_breakers import protected_llm_call, get_breaker
+    import pybreaker
+    _CB_AVAILABLE = True
+except ImportError:
+    _CB_AVAILABLE = False
+    print("⚠ pybreaker not installed — circuit breakers disabled")
 
-# ── Keep all original variable names for compatibility with server.py ───────
+OLLAMA_HOST  = os.getenv("OLLAMA_HOST",  "http://host.docker.internal:11434")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
 
 GROQ_PRIMARY_MODELS = [
     "llama-3.1-8b-instant",
@@ -23,33 +36,32 @@ GROQ_PRIMARY_MODELS = [
     "llama-3.3-70b-versatile",
 ]
 
-GROQ_EXTENDED_MODELS = []   # Empty - we are not using extra models
+GROQ_EXTENDED_MODELS = []
 
-# Deduplicated fallback list — no overlap with primary to avoid double-spending quota
 GROQ_FALLBACK_MODELS = [
     "qwen/qwen3-32b",
-    "llama-3.1-8b-instant",   # kept as last resort if primary slot fails
+    "llama-3.1-8b-instant",
 ]
 
-# 70b model intentionally excluded — it burns the most TPD tokens and is the
-# first to hit daily limits. Synthesis uses smaller, cheaper models only.
 SYNTHESIS_MODELS = [
     "openai/gpt-oss-20b",
     "llama-3.1-8b-instant",
     "qwen/qwen3-32b",
 ]
 
-_MAX_OUTPUT_CHARS = 2200
+_MAX_OUTPUT_CHARS     = 2200
 _MAX_CONCURRENT_CALLS = 3
-_TPD_BLOCK_TTL = 3600 * 6   # Block TPD-exhausted models for 6 hours
+_TPD_BLOCK_TTL        = 3600 * 6
 
 _ollama_available: Optional[bool] = None
-_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_CALLS)
-_blocked_models: set = set()   # In-memory fallback if Redis unavailable
+_semaphore   = asyncio.Semaphore(_MAX_CONCURRENT_CALLS)
+_blocked_models: set = set()
 
-# ── Redis client (shared with server.py) ─────────────────────────────────────
+
+# ── Redis client ──────────────────────────────────────────────────────────────
 
 _redis_client = None
+
 
 def _get_redis():
     global _redis_client
@@ -67,7 +79,13 @@ def _get_redis():
 
 
 def _is_model_blocked(model: str) -> bool:
-    """Check Redis first, fall back to in-memory set."""
+    if _CB_AVAILABLE:
+        try:
+            breaker = get_breaker(model)
+            if breaker.current_state == pybreaker.STATE_OPEN:
+                return True
+        except Exception:
+            pass
     r = _get_redis()
     if r:
         try:
@@ -78,26 +96,24 @@ def _is_model_blocked(model: str) -> bool:
 
 
 def _block_model(model: str, ttl: int = _TPD_BLOCK_TTL) -> None:
-    """Persist block in Redis with TTL so it survives restarts."""
     _blocked_models.add(model)
     r = _get_redis()
     if r:
         try:
             r.setex(f"blocked_model:{model}", ttl, "1")
-            print(f"🔒 {model} blocked in Redis for {ttl//3600}h")
+            print(f"🔒 {model} blocked in Redis for {ttl // 3600}h")
             return
         except Exception as e:
             print(f"⚠ Could not persist block to Redis: {e}")
     print(f"🔒 {model} blocked in-memory only (Redis unavailable)")
 
 
-# ── Ollama Health Check ──────────────────────────────────────────────────────
+# ── Ollama Health Check ───────────────────────────────────────────────────────
 
 async def _check_ollama() -> bool:
     global _ollama_available
     if _ollama_available is not None:
         return _ollama_available
-
     try:
         import httpx
         async with httpx.AsyncClient(timeout=5.0) as client:
@@ -105,17 +121,15 @@ async def _check_ollama() -> bool:
             if r.status_code != 200:
                 _ollama_available = False
                 return False
-
-            data = r.json()
+            data      = r.json()
             available = [m.get("name", "") for m in data.get("models", [])]
-            base = OLLAMA_MODEL.split(":")[0]
+            base      = OLLAMA_MODEL.split(":")[0]
             if any(base in name or OLLAMA_MODEL in name for name in available):
                 _ollama_available = True
                 print(f"✅ Ollama reachable — model: {OLLAMA_MODEL}")
                 return True
     except Exception as e:
         print(f"⚠ Ollama not reachable: {e}")
-
     _ollama_available = False
     return False
 
@@ -125,45 +139,69 @@ def reset_ollama_cache() -> None:
     _ollama_available = None
 
 
-# ── LLM Factory ──────────────────────────────────────────────────────────────
+# ── LLM Factory ───────────────────────────────────────────────────────────────
 
 def _make_llm(provider: str, model: str, temperature: float = 0.7):
     if provider == "groq":
         return ChatGroq(model=model, temperature=temperature)
+    if provider == "google":
+        # langchain-google-genai must be installed
+        from langchain_google_genai import ChatGoogleGenerativeAI
+        return ChatGoogleGenerativeAI(model=model, temperature=temperature)
     if provider == "ollama":
         return ChatOllama(model=model, temperature=temperature, base_url=OLLAMA_HOST)
     raise ValueError(f"Unknown provider: {provider}")
 
 
-# ── Retry Helper ─────────────────────────────────────────────────────────────
+# ── Retry Helper ──────────────────────────────────────────────────────────────
 
-async def _invoke_with_retry(llm, messages, max_retries: int = 4, base_delay: float = 3.0):
+async def _invoke_with_retry(
+    llm,
+    messages,
+    model_name: str = "unknown",
+    max_retries: int = 4,
+    base_delay: float = 3.0,
+):
     for attempt in range(max_retries):
         try:
             async with _semaphore:
-                return await llm.ainvoke(messages)
+                if _CB_AVAILABLE:
+                    return await protected_llm_call(llm, messages, model_name=model_name)
+                else:
+                    return await llm.ainvoke(messages)
+
         except Exception as e:
             err_str = str(e).lower()
+
+            if _CB_AVAILABLE and "circuit breaker open" in err_str:
+                print(f"⚡ {model_name} circuit open — aborting retries")
+                raise
+
             if any(x in err_str for x in ["429", "rate_limit", "quota", "tokens per day", "tpd"]):
                 if attempt < max_retries - 1:
                     wait = base_delay * (2 ** attempt)
-                    print(f"⏳ Rate limit — retrying in {wait:.1f}s (attempt {attempt+1})")
+                    print(f"⏳ Rate limit on {model_name} — retrying in {wait:.1f}s (attempt {attempt + 1})")
                     await asyncio.sleep(wait)
                     continue
-            print(f"❌ Model failed: {e}")
+            print(f"❌ {model_name} failed: {e}")
             raise
-    raise RuntimeError("All retries exhausted")
+
+    raise RuntimeError(f"All retries exhausted for {model_name}")
 
 
-# ── Active Models — hard cap at 3 total (Groq + Ollama combined) ─────────────
+# ── Active Models ─────────────────────────────────────────────────────────────
 
 async def _active_models() -> List[Tuple[str, str]]:
+    """
+    FIX #2: Now includes Google Gemini models when GOOGLE_API_KEY is set.
+    Previously they appeared in /health but were never added to the pool.
+    """
     models: List[Tuple[str, str]] = []
+    ollama_ok  = await _check_ollama()
+    google_ok  = bool(os.getenv("GOOGLE_API_KEY"))
 
-    ollama_ok = await _check_ollama()
-
-    # Reserve 1 slot for Ollama if available, so Groq gets max 2 slots
-    groq_slots = 2 if ollama_ok else 3
+    # Reserve one slot for Google/Ollama if either is available
+    groq_slots = 2 if (ollama_ok or google_ok) else 3
 
     for m in GROQ_PRIMARY_MODELS:
         if len(models) >= groq_slots:
@@ -171,38 +209,40 @@ async def _active_models() -> List[Tuple[str, str]]:
         if not _is_model_blocked(m):
             models.append(("groq", m))
 
-    if ollama_ok:
+    # Add Google model if available
+    if google_ok and not _is_model_blocked("gemini-1.5-flash"):
+        models.append(("google", "gemini-1.5-flash"))
+
+    # Add Ollama model if available (Google takes priority if both present)
+    if ollama_ok and not google_ok:
         models.append(("ollama", OLLAMA_MODEL))
 
     print(f"🤖 Running {len(models)} models in parallel: {[m for _, m in models]}")
     return models
 
 
-# ── Research with Fallback ───────────────────────────────────────────────────
+# ── Research with Fallback ────────────────────────────────────────────────────
 
 async def _get_research_from_model(
     provider: str, model_name: str, query: str,
-    web_context: str = "", critique: str = "", memory_context: str = ""
+    web_context: str = "", critique: str = "", memory_context: str = "",
 ) -> str:
     try:
-        llm = _make_llm(provider, model_name, temperature=0.7)
-
+        llm  = _make_llm(provider, model_name, temperature=0.7)
         msgs = [
-            SystemMessage(content="You are an expert researcher. Provide detailed, accurate, well-organised findings with clear ## sections."),
-            HumanMessage(content=f"""Research this topic thoroughly: {query}
-
-Conversation Context:
-{memory_context if memory_context else "None"}
-
-Web Search Results:
-{web_context if web_context else "None"}
-
-Critique to address:
-{critique if critique and critique.strip().upper() != "APPROVED" else "None"}
-""")
+            SystemMessage(content=(
+                "You are an expert researcher. Provide detailed, accurate, "
+                "well-organised findings with clear ## sections."
+            )),
+            HumanMessage(content=(
+                f"Research this topic thoroughly: {query}\n\n"
+                f"Conversation Context:\n{memory_context or 'None'}\n\n"
+                f"Web Search Results:\n{web_context or 'None'}\n\n"
+                f"Critique to address:\n"
+                f"{critique if critique and critique.strip().upper() != 'APPROVED' else 'None'}"
+            )),
         ]
-
-        response = await _invoke_with_retry(llm, msgs)
+        response = await _invoke_with_retry(llm, msgs, model_name=model_name)
         return f"--- From {provider}/{model_name} ---\n{response.content}\n"
 
     except Exception as e:
@@ -210,7 +250,6 @@ Critique to address:
         if any(x in err_lower for x in ["429", "rate_limit", "quota", "tokens per day", "tpd"]):
             print(f"⚠ {model_name} hit daily limit → blocking")
             _block_model(model_name)
-
             for fallback in GROQ_FALLBACK_MODELS:
                 if _is_model_blocked(fallback) or fallback == model_name:
                     continue
@@ -224,15 +263,15 @@ Critique to address:
         raise
 
 
-# ── Helpers ──────────────────────────────────────────────────────────────────
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _build_memory_context(history: list, max_turns: int = 4) -> str:
     if not history:
         return ""
     recent = history[-(max_turns * 2):]
-    lines = []
+    lines  = []
     for turn in recent:
-        role = turn.get("role", "")
+        role    = turn.get("role", "")
         content = turn.get("content", "")[:280]
         if role == "user":
             lines.append(f"User: {content}")
@@ -253,11 +292,11 @@ async def fetch_web_context(query: str) -> str:
         return ""
     try:
         from langchain_tavily import TavilySearch
-        tool = TavilySearch(max_results=4)
+        tool    = TavilySearch(max_results=4)
         results = await asyncio.to_thread(tool.invoke, {"query": query})
-        items = results if isinstance(results, list) else results.get("results", [])
-        parts = [
-            f"**{r.get('title','')}**\n{r.get('content','')[:400]}\nSource: {r.get('url','')}"
+        items   = results if isinstance(results, list) else results.get("results", [])
+        parts   = [
+            f"**{r.get('title', '')}**\n{r.get('content', '')[:400]}\nSource: {r.get('url', '')}"
             for r in items
         ]
         print(f"🌐 Tavily: {len(items)} web results fetched")
@@ -267,23 +306,26 @@ async def fetch_web_context(query: str) -> str:
         return ""
 
 
-# ── Main Research Function ───────────────────────────────────────────────────
+# ── Main Research Function ────────────────────────────────────────────────────
 
 async def research(state: dict) -> dict:
-    query = state["query"]
-    iteration = state.get("iteration", 0)
+    query             = state["query"]
+    iteration         = state.get("iteration", 0)
     previous_critique = state.get("critique", "")
-    history = state.get("history", [])
+    history           = state.get("history", [])
 
     print(f"🔍 Research iteration {iteration} for: {query}")
 
     memory_context = _build_memory_context(history)
     if memory_context:
-        print(f"🧠 Memory context injected")
+        print("🧠 Memory context injected")
 
     web_context, active_models = await asyncio.gather(
         fetch_web_context(query), _active_models()
     )
+
+    ollama_in_pool  = any(p == "ollama"  for p, _ in active_models)
+    google_in_pool  = any(p == "google"  for p, _ in active_models)
 
     tasks = [
         _get_research_from_model(p, m, query, web_context, previous_critique, memory_context)
@@ -292,13 +334,20 @@ async def research(state: dict) -> dict:
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
     valid_results: List[str] = []
+    # FIX #5: track which models actually succeeded / failed
+    models_succeeded: List[str] = []
+    models_failed:    List[str] = []
+
     for i, result in enumerate(results):
         p, m = active_models[i]
+        label = f"{p}/{m}"
         if isinstance(result, Exception):
-            print(f"⚠ Model {p}/{m} failed: {result}")
+            print(f"⚠ Model {label} failed: {result}")
+            models_failed.append(label)
         else:
             valid_results.append(result)
-            print(f"✓ Model {p}/{m} succeeded")
+            models_succeeded.append(label)
+            print(f"✓ Model {label} succeeded")
 
     if len(valid_results) < 2:
         print("⚠ Forcing extra fallback...")
@@ -310,40 +359,54 @@ async def research(state: dict) -> dict:
                     "groq", fm, query, web_context, previous_critique, memory_context
                 )
                 valid_results.append(res)
+                models_succeeded.append(f"groq/{fm}")
                 break
             except Exception:
+                models_failed.append(f"groq/{fm}")
                 continue
 
-    # Synthesis
+    # ── Synthesis ─────────────────────────────────────────────────────────────
     truncated = _truncate_outputs(valid_results)
-    combined = "\n\n".join(truncated)
+    combined  = "\n\n".join(truncated)
 
-    synthesis_prompt = f"""Synthesise the research outputs below into one high-quality, coherent, comprehensive final report.
-Remove duplicates. Use clear markdown ## sections.
-Directly answer the user's query: "{query}"
-
-Conversation Context:
-{memory_context if memory_context else "None"}
-
-Critic Feedback:
-{previous_critique if previous_critique and previous_critique.strip().upper() != "APPROVED" else "None"}
-
-Raw Model Outputs:
-{combined}
-
-Final Synthesised Research:"""
+    synthesis_prompt = (
+        f'Synthesise the research outputs below into one high-quality, coherent, '
+        f'comprehensive final report.\nRemove duplicates. Use clear markdown ## sections.\n'
+        f'Directly answer the user\'s query: "{query}"\n\n'
+        f"Conversation Context:\n{memory_context or 'None'}\n\n"
+        f"Critic Feedback:\n"
+        f"{previous_critique if previous_critique and previous_critique.strip().upper() != 'APPROVED' else 'None'}\n\n"
+        f"Raw Model Outputs:\n{combined}\n\nFinal Synthesised Research:"
+    )
 
     final_research = None
 
-    if _ollama_available:
+    if ollama_in_pool:
         try:
-            ollama_llm = _make_llm("ollama", OLLAMA_MODEL, temperature=0.3)
-            resp = await _invoke_with_retry(ollama_llm, [HumanMessage(content=synthesis_prompt)])
+            ollama_llm     = _make_llm("ollama", OLLAMA_MODEL, temperature=0.3)
+            resp           = await _invoke_with_retry(
+                ollama_llm,
+                [HumanMessage(content=synthesis_prompt)],
+                model_name=f"ollama/{OLLAMA_MODEL}",
+            )
             final_research = resp.content
             print(f"✅ Synthesis complete via ollama/{OLLAMA_MODEL}")
         except Exception as e:
             print(f"⚠ Ollama synthesis failed ({type(e).__name__}: {e}) — falling back to Groq")
-            reset_ollama_cache()  # Force re-check on next request
+            reset_ollama_cache()
+
+    if not final_research and google_in_pool:
+        try:
+            google_llm = _make_llm("google", "gemini-1.5-flash", temperature=0.3)
+            resp       = await _invoke_with_retry(
+                google_llm,
+                [HumanMessage(content=synthesis_prompt)],
+                model_name="google/gemini-1.5-flash",
+            )
+            final_research = resp.content
+            print("✅ Synthesis complete via google/gemini-1.5-flash")
+        except Exception as e:
+            print(f"⚠ Google synthesis failed: {e}")
 
     if not final_research:
         available = [m for m in SYNTHESIS_MODELS if not _is_model_blocked(m)]
@@ -352,8 +415,12 @@ Final Synthesised Research:"""
             if _is_model_blocked(model_name):
                 continue
             try:
-                llm = ChatGroq(model=model_name, temperature=0.3)
-                resp = await _invoke_with_retry(llm, [HumanMessage(content=synthesis_prompt)])
+                llm            = ChatGroq(model=model_name, temperature=0.3)
+                resp           = await _invoke_with_retry(
+                    llm,
+                    [HumanMessage(content=synthesis_prompt)],
+                    model_name=model_name,
+                )
                 final_research = resp.content
                 print(f"✅ Synthesis complete via groq/{model_name}")
                 break
@@ -366,7 +433,12 @@ Final Synthesised Research:"""
     print(f"✅ Research iteration {iteration} complete ({len(valid_results)} models succeeded)")
 
     return {
-        "research": final_research,
-        "model_outputs": valid_results,
-        "messages": state.get("messages", []) + [{"role": "researcher", "content": final_research}]
+        "research":          final_research,
+        "model_outputs":     valid_results,
+        # FIX #5: expose accurate succeeded/failed lists for server.py SSE
+        "models_succeeded":  models_succeeded,
+        "models_failed":     models_failed,
+        "messages":          state.get("messages", []) + [
+            {"role": "researcher", "content": final_research}
+        ],
     }

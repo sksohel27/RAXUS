@@ -1,40 +1,201 @@
-services:
 
-  nexus-redis:
-    image: redis/redis-stack:latest
-    restart: unless-stopped
+services:
+  # PostgreSQL Database (optional, for persistent history)
+  # postgres:
+  #   image: postgres:15-alpine
+  #   container_name: research-upgrade-postgres
+  #   environment:
+  #     POSTGRES_USER: raxus
+  #     POSTGRES_PASSWORD: raxus_secure_password_change_me
+  #     POSTGRES_DB: raxus
+  #   ports:
+  #     - "5432:5432"
+  #   volumes:
+  #     - postgres_data:/var/lib/postgresql/data
+  #   networks:
+  #     - research-net
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "pg_isready -U raxus"]
+  #     interval: 10s
+  #     timeout: 5s
+  #     retries: 5
+  #   restart: unless-stopped
+
+  # Redis (Cache & Message Broker)
+  redis:
+    image: redis:7-alpine
+    container_name: research-upgrade-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
     networks:
-      - nexus-net
+      - research-net
+    command: redis-server --appendonly yes
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 5
-
-  nexus-api:
-    build: .
-    image: research-upgrade-api:latest
     restart: unless-stopped
-    command: uvicorn server:app --host 0.0.0.0 --port 8000 --reload
+
+  # RabbitMQ (Message Bus for inter-agent communication)
+  rabbitmq:
+    image: rabbitmq:3.12-management-alpine
+    container_name: research-upgrade-rabbitmq
+    ports:
+      - "5672:5672"   # AMQP port
+      - "15672:15672" # Management UI
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    networks:
+      - research-net
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  # FastAPI Application Server
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: research-upgrade-app
     ports:
       - "8000:8000"
     depends_on:
-      nexus-redis:
+      redis:
         condition: service_healthy
-    networks:
-      - nexus-net
-
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-
-    env_file:
-      - .env
-
+      rabbitmq:
+        condition: service_healthy
+      # postgres:  # Uncomment if using PostgreSQL
+      #   condition: service_healthy
     environment:
-      REDIS_URL: redis://nexus-redis:6379
-      OLLAMA_HOST: http://host.docker.internal:11434
-      OLLAMA_MODEL: llama3.2
+      # API Keys (set in .env file)
+      GROQ_API_KEY: ${GROQ_API_KEY}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      
+      # Service URLs
+      REDIS_URL: redis://redis:6379/0
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      # DATABASE_URL: postgresql://raxus:raxus_secure_password_change_me@postgres:5432/raxus
+      
+      # Ollama (if self-hosted)
+      # OLLAMA_HOST: http://ollama:11434
+      # OLLAMA_MODEL: llama3.2
+      
+      # Python settings
+      PYTHONUNBUFFERED: 1
+    volumes:
+      - ./static:/app/static
+      - ./agents:/app/agents
+      - ./graph:/app/graph
+    networks:
+      - research-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+    # Command override (optional)
+    # command: python -m uvicorn server:app --host 0.0.0.0 --port 8000 --reload
 
+  # Celery Worker (Distributed Task Queue)
+  celery-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.celery
+    container_name: research-upgrade-celery-worker
+    command: celery -A celery_app worker --loglevel=info --pool=solo --concurrency=1
+    depends_on:
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      # Celery configuration
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      
+      # API Keys
+      GROQ_API_KEY: ${GROQ_API_KEY}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      
+      # Service URLs
+      REDIS_URL: redis://redis:6379/0
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      # DATABASE_URL: postgresql://raxus:raxus_secure_password_change_me@postgres:5432/raxus
+      
+      # Python settings
+      PYTHONUNBUFFERED: 1
+    volumes:
+      - ./agents:/app/agents
+      - ./graph:/app/graph
+    networks:
+      - research-net
+    healthcheck:
+      test: ["CMD", "celery", "-A", "celery_app", "inspect", "active"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  # Celery Beat (Scheduler - Optional, for periodic tasks)
+  # celery-beat:
+  #   build:
+  #     context: .
+  #     dockerfile: Dockerfile.celery
+  #   container_name: research-upgrade-celery-beat
+  #   command: celery -A celery_app beat --loglevel=info
+  #   depends_on:
+  #     - redis
+  #     - celery-worker
+  #   environment:
+  #     CELERY_BROKER_URL: redis://redis:6379/0
+  #     CELERY_RESULT_BACKEND: redis://redis:6379/0
+  #     PYTHONUNBUFFERED: 1
+  #   networks:
+  #     - research-net
+  #   restart: unless-stopped
+
+  # Ollama (Self-hosted LLM - Optional)
+  # ollama:
+  #   image: ollama/ollama:latest
+  #   container_name: research-upgrade-ollama
+  #   ports:
+  #     - "11434:11434"
+  #   volumes:
+  #     - ollama_data:/root/.ollama
+  #   networks:
+  #     - research-net
+  #   environment:
+  #     - OLLAMA_MODELS=/root/.ollama/models
+  #   restart: unless-stopped
+  #   # Note: Must pull a model after starting:
+  #   # docker exec research-upgrade-ollama ollama pull llama3.2
+
+# Named volumes for persistent data
+volumes:
+  redis_data:
+    driver: local
+  rabbitmq_data:
+    driver: local
+  # postgres_data:
+  #   driver: local
+  # ollama_data:
+  #   driver: local
+
+# Docker network
 networks:
-  nexus-net:
+  research-net:
     driver: bridge
