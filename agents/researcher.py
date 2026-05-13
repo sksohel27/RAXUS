@@ -7,6 +7,18 @@ Fixes applied:
   • research() now returns "models_succeeded" and "models_failed" lists so
     server.py can emit accurate SSE model tracking (not a slice guess)
   • Circuit breaker integration via protected_llm_call (graceful if pybreaker missing)
+
+FIX #6 (hang fix — ROOT CAUSE):
+  • asyncio.wait_for(..., timeout=call_timeout) added around every llm.ainvoke()
+    and protected_llm_call() call in _invoke_with_retry().
+    Previously, if a Groq/Google/Ollama API connection was established but the
+    server stopped sending data (silent TCP hang), ainvoke() would block forever.
+    With max_retries=4 and the first attempt never returning the pipeline stalled
+    for hours. Now each call is hard-capped at 45 s (synthesis: 60 s).
+  • asyncio.TimeoutError is caught separately: retried up to max_retries times
+    with a short fixed delay, then raised so the caller can try a fallback model.
+  • fetch_web_context() wrapped with a 15 s asyncio.wait_for so a slow Tavily
+    response cannot delay the whole research step.
 """
 
 import asyncio
@@ -52,6 +64,11 @@ SYNTHESIS_MODELS = [
 _MAX_OUTPUT_CHARS     = 2200
 _MAX_CONCURRENT_CALLS = 3
 _TPD_BLOCK_TTL        = 3600 * 6
+
+# FIX #6: per-call hard timeouts (seconds)
+_LLM_CALL_TIMEOUT      = 45.0   # research / critique calls
+_SYNTHESIS_TIMEOUT     = 60.0   # synthesis step gets a little more room
+_WEB_FETCH_TIMEOUT     = 15.0   # Tavily web-context fetch
 
 _ollama_available: Optional[bool] = None
 _semaphore   = asyncio.Semaphore(_MAX_CONCURRENT_CALLS)
@@ -145,7 +162,6 @@ def _make_llm(provider: str, model: str, temperature: float = 0.7):
     if provider == "groq":
         return ChatGroq(model=model, temperature=temperature)
     if provider == "google":
-        # langchain-google-genai must be installed
         from langchain_google_genai import ChatGoogleGenerativeAI
         return ChatGoogleGenerativeAI(model=model, temperature=temperature)
     if provider == "ollama":
@@ -161,14 +177,44 @@ async def _invoke_with_retry(
     model_name: str = "unknown",
     max_retries: int = 4,
     base_delay: float = 3.0,
+    call_timeout: float = _LLM_CALL_TIMEOUT,   # FIX #6: hard per-call cap
 ):
+    """
+    Invoke an LLM with retry + exponential backoff for rate limits.
+
+    FIX #6: Every ainvoke() / protected_llm_call() is now wrapped in
+    asyncio.wait_for(timeout=call_timeout).  A silent TCP hang (connection
+    established, server stops sending) previously caused the pipeline to
+    block indefinitely.  TimeoutError is retried up to max_retries times;
+    the last timeout propagates so the caller can choose a fallback model.
+    """
     for attempt in range(max_retries):
         try:
             async with _semaphore:
+                # FIX #6: hard timeout around the actual network call
                 if _CB_AVAILABLE:
-                    return await protected_llm_call(llm, messages, model_name=model_name)
+                    return await asyncio.wait_for(
+                        protected_llm_call(llm, messages, model_name=model_name),
+                        timeout=call_timeout,
+                    )
                 else:
-                    return await llm.ainvoke(messages)
+                    return await asyncio.wait_for(
+                        llm.ainvoke(messages),
+                        timeout=call_timeout,
+                    )
+
+        except asyncio.TimeoutError:
+            # FIX #6: treat timeout as a retriable transient error
+            print(
+                f"⏱ {model_name} timed out after {call_timeout:.0f}s "
+                f"(attempt {attempt + 1}/{max_retries})"
+            )
+            if attempt < max_retries - 1:
+                await asyncio.sleep(2.0)   # brief pause before retry
+                continue
+            raise RuntimeError(
+                f"{model_name} timed out on all {max_retries} attempts"
+            )
 
         except Exception as e:
             err_str = str(e).lower()
@@ -292,15 +338,22 @@ async def fetch_web_context(query: str) -> str:
         return ""
     try:
         from langchain_tavily import TavilySearch
-        tool    = TavilySearch(max_results=4)
-        results = await asyncio.to_thread(tool.invoke, {"query": query})
-        items   = results if isinstance(results, list) else results.get("results", [])
-        parts   = [
+        tool = TavilySearch(max_results=4)
+        # FIX #6: hard timeout so a slow Tavily response cannot stall research
+        results = await asyncio.wait_for(
+            asyncio.to_thread(tool.invoke, {"query": query}),
+            timeout=_WEB_FETCH_TIMEOUT,
+        )
+        items = results if isinstance(results, list) else results.get("results", [])
+        parts = [
             f"**{r.get('title', '')}**\n{r.get('content', '')[:400]}\nSource: {r.get('url', '')}"
             for r in items
         ]
         print(f"🌐 Tavily: {len(items)} web results fetched")
         return "\n\n---\n\n".join(parts)
+    except asyncio.TimeoutError:
+        print(f"⚠ Tavily timed out after {_WEB_FETCH_TIMEOUT:.0f}s — continuing without web context")
+        return ""
     except Exception as e:
         print(f"⚠ Tavily failed: {e}")
         return ""
@@ -383,11 +436,12 @@ async def research(state: dict) -> dict:
 
     if ollama_in_pool:
         try:
-            ollama_llm     = _make_llm("ollama", OLLAMA_MODEL, temperature=0.3)
-            resp           = await _invoke_with_retry(
+            ollama_llm = _make_llm("ollama", OLLAMA_MODEL, temperature=0.3)
+            resp = await _invoke_with_retry(
                 ollama_llm,
                 [HumanMessage(content=synthesis_prompt)],
                 model_name=f"ollama/{OLLAMA_MODEL}",
+                call_timeout=_SYNTHESIS_TIMEOUT,   # FIX #6: longer cap for synthesis
             )
             final_research = resp.content
             print(f"✅ Synthesis complete via ollama/{OLLAMA_MODEL}")
@@ -398,10 +452,11 @@ async def research(state: dict) -> dict:
     if not final_research and google_in_pool:
         try:
             google_llm = _make_llm("google", "gemini-1.5-flash", temperature=0.3)
-            resp       = await _invoke_with_retry(
+            resp = await _invoke_with_retry(
                 google_llm,
                 [HumanMessage(content=synthesis_prompt)],
                 model_name="google/gemini-1.5-flash",
+                call_timeout=_SYNTHESIS_TIMEOUT,   # FIX #6
             )
             final_research = resp.content
             print("✅ Synthesis complete via google/gemini-1.5-flash")
@@ -415,11 +470,12 @@ async def research(state: dict) -> dict:
             if _is_model_blocked(model_name):
                 continue
             try:
-                llm            = ChatGroq(model=model_name, temperature=0.3)
-                resp           = await _invoke_with_retry(
+                llm  = ChatGroq(model=model_name, temperature=0.3)
+                resp = await _invoke_with_retry(
                     llm,
                     [HumanMessage(content=synthesis_prompt)],
                     model_name=model_name,
+                    call_timeout=_SYNTHESIS_TIMEOUT,   # FIX #6
                 )
                 final_research = resp.content
                 print(f"✅ Synthesis complete via groq/{model_name}")

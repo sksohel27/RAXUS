@@ -1,18 +1,8 @@
-"""
-Celery tasks — one per agent.
-
-Each task wraps the async agent function with asyncio.run() so it can
-run inside a synchronous Celery worker process.
-
-Retry policy:
-  max_retries=3, exponential backoff (2^n seconds: 2s, 4s, 8s)
-  Rate-limit errors (429) are retried; all others propagate.
-"""
 import asyncio
 from celery_app import celery
 
 
-# ── Research task ─────────────────────────────────────────────────────────────
+# Research task 
 
 @celery.task(
     name="tasks.run_research",
@@ -36,7 +26,7 @@ def run_research_task(self, state: dict) -> dict:
         raise  # Non-rate-limit errors bubble up immediately
 
 
-# ── Critique task ─────────────────────────────────────────────────────────────
+# Critique task
 
 @celery.task(
     name="tasks.run_critique",
@@ -56,7 +46,7 @@ def run_critique_task(self, state: dict) -> dict:
         raise
 
 
-# ── Summarize task ────────────────────────────────────────────────────────────
+# Summarize task
 
 @celery.task(
     name="tasks.run_summarize",

@@ -1,15 +1,4 @@
-"""
-Shared utilities — single source of truth for cross-module constants.
-
-Fix (5): FOLLOWUP_RE defined here and imported everywhere else.
-         Previously it was duplicated across intent.py and main.py,
-         causing subtle divergence bugs.
-"""
 import re
-
-# ── Follow-up detection regex ─────────────────────────────────────────────────
-# Matches vague follow-up phrases that reference prior context.
-# Used by intent classifier (Tier 0) and query resolver in main.py.
 
 FOLLOWUP_RE = re.compile(
     r"\b("

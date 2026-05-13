@@ -7,8 +7,15 @@ Fix #4 applied:
   called from an async context and raises DeprecationWarning (will become
   an error in a future release).
 
+FIX #6 (hang fix):
+  _dispatch_task() timeout reduced from 120 s → 25 s.
+  A new _celery_available() fast-path check pings the broker before
+  dispatching; if the broker is unreachable it skips Celery immediately
+  instead of waiting for the 25 s timeout.  Total worst-case overhead
+  per node dropped from 120 s to ~3 s.
+
 Fallback chain per node:
-  1. Celery task (distributed worker)
+  1. Celery task (distributed worker) — only attempted if broker is reachable
   2. Direct async call (in-process, original behaviour)
 """
 
@@ -42,16 +49,48 @@ def should_continue(state: ResearchState) -> str:
     return "research"
 
 
+# ── Celery broker fast-check ──────────────────────────────────────────────────
+
+_celery_broker_ok: bool | None = None   # None = unchecked
+
+
+async def _celery_available() -> bool:
+    """
+    FIX #6: Ping the Celery broker (Redis) before attempting task dispatch.
+    Caches the result for the lifetime of the process.  This avoids the
+    full 25 s timeout on every node when Celery is simply not running.
+    """
+    global _celery_broker_ok
+    if _celery_broker_ok is not None:
+        return _celery_broker_ok
+    try:
+        import os
+        import redis
+        url = os.getenv("REDIS_URL", "redis://localhost:6379")
+        r   = redis.from_url(url, socket_connect_timeout=2)
+        r.ping()
+        _celery_broker_ok = True
+        print("✅ Celery broker reachable — using distributed workers")
+    except Exception as e:
+        _celery_broker_ok = False
+        print(f"⚠ Celery broker not reachable ({e}) — using direct in-process calls")
+    return _celery_broker_ok
+
+
 # ── Celery dispatch helper ────────────────────────────────────────────────────
 
-async def _dispatch_task(task_fn, state: dict, timeout: int = 120) -> dict:
+async def _dispatch_task(task_fn, state: dict, timeout: int = 25) -> dict:
     """
     Dispatch a Celery task and await its result.
     Falls back to direct async call if Celery is unavailable.
 
     FIX #4: asyncio.get_event_loop() → asyncio.get_running_loop()
-    get_event_loop() is deprecated in Python 3.10+ inside async functions.
+    FIX #6: timeout reduced 120 → 25 s; broker pre-check added so we skip
+            Celery entirely (and avoid any wait) when Redis is unreachable.
     """
+    if not await _celery_available():
+        raise RuntimeError("Celery broker unavailable — using direct fallback")
+
     try:
         task = task_fn.delay(state)
         # FIX #4: use get_running_loop() — safe from within async context
